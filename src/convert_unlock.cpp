@@ -861,6 +861,21 @@ public:
         return result;
     }
 
+    // Filler fast-path probe: the caller only ever reads row 0 (an all-reject
+    // round emits row 0 and discards the rest; a match falls through to a
+    // true draft round that recomputes everything), so reduce row 0 only.
+    // The batch evaluation is identical to verify_argmax (same tokens, same
+    // row count, same kernels), hence row 0 is bit-identical while the
+    // unread rows skip their CPU reduction pass.
+    llama_token verify_first_argmax(const llama_token * tokens, int count, int vocabulary) {
+        append_draft(tokens, count);
+        const float * scores = llama_get_logits_ith(ctx.get(), 0);
+        require(scores != nullptr, "runtime did not return verification batch logits");
+        const auto best = std::max_element(scores, scores + vocabulary);
+        require(std::isfinite(*best), "model returned a non-finite logit");
+        return static_cast<llama_token>(best - scores);
+    }
+
     bool truncate(llama_pos pos) {
         return discard_after(pos);
     }

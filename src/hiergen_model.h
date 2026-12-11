@@ -876,8 +876,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         // round so no backend call happens inside the parallel section.
         std::vector<const float *> target_rows;
         // Filler verify batch (pending token repeated): reused across rounds,
-        // resized only when k grows.
+        // resized only when k grows. Same for the true-round token buffer.
         std::vector<llama_token> filler_tokens;
+        std::vector<llama_token> verify_tokens;
         const auto sample_next = [&]() -> llama_token {
             if (response.active()) {
                 return response.sample(local, sampler, vocabulary);
@@ -944,13 +945,13 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             if (!stochastic && !response.active()) {
                 const llama_pos filler_base = local.position;
                 filler_tokens.assign(static_cast<size_t>(k) + 1, token);
-                const auto filler_argmax =
-                    local.verify_argmax(filler_tokens.data(), k + 1, vocabulary);
+                const llama_token filler_first =
+                    local.verify_first_argmax(filler_tokens.data(), k + 1, vocabulary);
                 local_peak = std::max(local_peak, static_cast<int>(local.position));
                 ++mtp_verify_batches;
                 mtp_drafted += k;
-                if (filler_argmax[0] != token) {
-                    const llama_token verified_tok = filler_argmax[0];
+                if (filler_first != token) {
+                    const llama_token verified_tok = filler_first;
                     sampled_last = Clock::now();
                     tokens.push_back(verified_tok);
                     if (boundary.ends(vocab, verified_tok, in_text) || (observe && !observe(tokens))) {
@@ -990,7 +991,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             // Draft rows are consumed once: greedy needs only argmax per row,
             // stochastic keeps owned distributions for the accept test.
             const float * draft_flat = weights.run_projection(draft_hiddens, k, vocabulary, threads);
-            std::vector<llama_token> verify_tokens;
+            verify_tokens.clear();
             verify_tokens.reserve(static_cast<size_t>(k) + 1);
             verify_tokens.push_back(token);
             if (stochastic && draft_probs.size() < static_cast<size_t>(k)) {
