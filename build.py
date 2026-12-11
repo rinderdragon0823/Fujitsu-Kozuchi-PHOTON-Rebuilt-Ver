@@ -29,22 +29,17 @@ def main():
         parser.error("--vulkan is for the Windows build; elsewhere build llama.cpp with GGML_VULKAN=ON")
     if args.cuda and os.name!="nt":
         parser.error("--cuda is for the Windows build; on Linux follow CUDA.md and pass --cuda-lib")
-    if args.llama_source is not None:
-        headers=args.llama_source.resolve()
-        library=args.llama_lib or headers/"build/bin"
-        cuda=args.cuda_lib
-    else:
-        engine=(args.engine or Path.home()/"ShinoEngine").resolve()
-        headers=engine/"src/llama.cpp"
-        library=args.llama_lib or engine/"bin-unlock-parallel"
-        cuda=args.cuda_lib or engine/"cuda/lib"
-    library=library.resolve()
+    engine=None if args.llama_source is not None else (args.engine or Path.home()/"ShinoEngine").resolve()
+    headers=args.llama_source.resolve() if engine is None else engine/"src/llama.cpp"
+    library=(args.llama_lib or headers/"build/bin" if engine is None else args.llama_lib or engine/"bin-unlock-parallel").resolve()
+    cuda=(args.cuda_lib if engine is None else args.cuda_lib or engine/"cuda/lib")
     cuda=cuda.resolve() if cuda is not None else None
     binary=args.output.resolve()
     binary.parent.mkdir(parents=True,exist_ok=True)
     if os.name=="nt" or sys.platform=="darwin":
         if args.llama_lib is not None or args.cuda_lib is not None:
             parser.error("the Windows and macOS builds use the llama.cpp source via CMake")
+        on=lambda flag:"ON" if flag else "OFF"
         if os.name=="nt":
             if binary.suffix.lower()!=".exe":
                 parser.error("Windows output must be an .exe file")
@@ -55,13 +50,18 @@ def main():
             # about 180 characters below the build directory, and MSBuild stops at 260.
             if args.vulkan and len(str(build_dir))>80:
                 parser.error(f"move the checkout to a shorter path: {build_dir} is too long for the Vulkan build")
-            platform_options=["-A","ARM64" if arm64 else "x64",
-                              f"-DGGML_VULKAN={'ON' if args.vulkan else 'OFF'}",f"-DGGML_CUDA={'ON' if args.cuda else 'OFF'}",
-                              f"-DGGML_NATIVE={'ON' if arm64 else 'OFF'}"]
+            platform_options=["-A","ARM64" if arm64 else "x64",f"-DGGML_VULKAN={on(args.vulkan)}",
+                              f"-DGGML_CUDA={on(args.cuda)}",f"-DGGML_NATIVE={on(arm64)}"]
+            if args.cuda:
+                # Single-arch build (e.g. 89 for RTX 4070 Ti) compiles dramatically
+                # faster than llama.cpp's default fat binary covering every arch.
+                arch=os.environ.get("SHINO_CUDA_ARCHITECTURES","").strip()
+                if arch:
+                    platform_options.append(f"-DCMAKE_CUDA_ARCHITECTURES={arch}")
             worker_name=binary.stem
         else:
             build_dir=ROOT/".build"/("macos-metal" if args.metal else "macos")
-            platform_options=[f"-DGGML_METAL={'ON' if args.metal else 'OFF'}","-DGGML_BLAS=OFF","-DGGML_CUDA=OFF"]
+            platform_options=[f"-DGGML_METAL={on(args.metal)}","-DGGML_BLAS=OFF","-DGGML_CUDA=OFF"]
             worker_name=binary.name
         subprocess.run([
             "cmake","-S",str(ROOT),"-B",str(build_dir),*platform_options,

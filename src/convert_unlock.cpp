@@ -1,5 +1,6 @@
 #include "gguf.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "llama.h"
 #include <nlohmann/json.hpp>
 
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -20,8 +22,12 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <regex>
@@ -52,9 +58,6 @@ static constexpr const char * portable_format = "photon-hiergen-portable-v1";
 static constexpr const char * retrofit_format = "inkling2-photon-retrofit-v1";
 static constexpr const char * retrofit_pooling_format = "inkling2-photon-retrofit-v2";
 static constexpr const char * retrofit_split_pooling_format = "inkling2-photon-retrofit-v3";
-static constexpr const char * reuse_format = "inkling2-photon-reuse-v3";
-static constexpr const char * previous_format = "inkling2-photon-reuse-v2";
-static constexpr int draft_tokens = 16;
 
 static void require(bool ok, const char * message) {
     if (!ok) {
@@ -72,6 +75,101 @@ static int argument(const char * value, int min, int max) {
 
 // Read only the GGUF directory. Each embedding row is read on demand from the
 // same file that supplies the original quantized MoE and attention tensors.
+
+// Static N-partitioned worker pool for the MTP output projection: fixed
+// lanes, disjoint output ranges, one barrier per round. Replaces ggml's
+// dynamic per-chunk dispatch (thousands of atomic steals per round) with
+// static partitioning; per-element math is ggml's own vec_dot path.
+struct MtpPool {
+    static constexpr int kLanes = 8;
+    MtpPool() {
+        for (int w = 1; w < kLanes; ++w) {
+            workers_.emplace_back([this, w] {
+                for (;;) {
+                    std::function<void()> job;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex_);
+                        cv_.wait(lock, [&] { return stop_ || ready_[w]; });
+                        if (stop_) return;
+                        job = std::move(jobs_[w]);
+                    }
+                    try {
+                        job();
+                    } catch (...) {
+                        failures_[w] = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        ready_[w] = false;
+                        done_[w] = true;
+                    }
+                    cv_done_.notify_one();
+                }
+            });
+        }
+    }
+    ~MtpPool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto & thread : workers_) thread.join();
+    }
+    MtpPool(const MtpPool &) = delete;
+    MtpPool & operator=(const MtpPool &) = delete;
+
+    template <typename Body>
+    void run(int count, int parts, Body && body) {
+        if (count <= 1 || parts <= 1) {
+            for (int j = 0; j < count; ++j) body(j);
+            return;
+        }
+        parts = std::min(parts, kLanes);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (int w = 1; w < parts; ++w) {
+                jobs_[w] = [&, w] {
+                    for (int j = w; j < count; j += parts) body(j);
+                };
+                failures_[w] = nullptr;
+                ready_[w] = true;
+                done_[w] = false;
+            }
+        }
+        cv_.notify_all();
+        std::exception_ptr lane_failure;
+        try {
+            for (int j = 0; j < count; j += parts) body(j);
+        } catch (...) {
+            lane_failure = std::current_exception();
+        }
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_done_.wait(lock, [&] {
+                for (int w = 1; w < parts; ++w) {
+                    if (!done_[w]) return false;
+                }
+                return true;
+            });
+        }
+        if (lane_failure) std::rethrow_exception(lane_failure);
+        for (int w = 1; w < parts; ++w) {
+            if (failures_[w]) std::rethrow_exception(failures_[w]);
+        }
+    }
+
+private:
+    std::vector<std::thread> workers_;
+    std::mutex mutex_;
+    std::condition_variable cv_, cv_done_;
+    std::function<void()> jobs_[kLanes];
+    std::exception_ptr failures_[kLanes];
+    bool ready_[kLanes] = {};
+    bool done_[kLanes] = {};
+    bool stop_ = false;
+};
+
 class Weights {
 public:
     explicit Weights(const fs::path & path, bool portable = false)
@@ -127,18 +225,21 @@ public:
 
     std::vector<float> embedding(llama_token token) {
         require(token >= 0 && token < rows, "token outside the GGUF embedding table");
+        auto cached = emb_cache.find(token);
+        if (cached != emb_cache.end()) return cached->second;
         file.seekg(offset + row_bytes * token);
-        std::vector<char> encoded(row_bytes);
-        require(bool(file.read(encoded.data(), encoded.size())), "could not read token embedding");
+        if (io_buf.size() < row_bytes) io_buf.resize(row_bytes);
+        require(bool(file.read(io_buf.data(), row_bytes)), "could not read token embedding");
         std::vector<float> result(width);
         if (embedding_type == GGML_TYPE_F32) {
-            std::memcpy(result.data(), encoded.data(), row_bytes);
+            std::memcpy(result.data(), io_buf.data(), row_bytes);
         } else {
             const auto convert = ggml_get_type_traits(embedding_type)->to_float;
             require(convert != nullptr, "unsupported token embedding quantization");
-            convert(encoded.data(), result.data(), width);
+            convert(io_buf.data(), result.data(), width);
         }
-        return result;
+        if (emb_cache.size() >= 8192) emb_cache.clear();
+        return emb_cache.emplace(token, std::move(result)).first->second;
     }
 
     std::vector<float> normalized_embedding(llama_token token) {
@@ -169,13 +270,16 @@ public:
             require(std::isfinite(embedding_epsilon) && embedding_epsilon > 0,
                     "invalid source token normalization epsilon");
         }
+        const auto cached = norm_cache.find(token);
+        if (cached != norm_cache.end()) return cached->second;
         auto row = embedding(token);
         const double squared = std::inner_product(row.begin(), row.end(), row.begin(), 0.0);
         const auto inverse_rms = 1.0f / std::sqrt(static_cast<float>(squared / width) + embedding_epsilon);
         for (int column = 0; column < width; ++column) {
             row[column] = row[column] * inverse_rms * embedding_norm[column];
         }
-        return row;
+        if (norm_cache.size() >= 8192) norm_cache.clear();
+        return norm_cache.emplace(token, std::move(row)).first->second;
     }
 
     ~Weights() {
@@ -185,42 +289,149 @@ public:
         if (out_backend) ggml_backend_free(out_backend);
     }
 
-    std::vector<std::vector<float>> project_logits(const std::vector<float> & hiddens,
-                                                   int count, int vocabulary, int threads) {
+    struct MtpGraph {
+        // Backing store for the ggml context; must outlive it.
+        std::vector<uint8_t> meta;
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{nullptr, ggml_free};
+        ggml_cgraph * graph = nullptr;
+        ggml_tensor * input = nullptr;
+        ggml_tensor * logits = nullptr;
+        int vocabulary = 0;
+    };
+
+    void build_projection(MtpGraph & slot, int count) {
+        slot.meta.assign(ggml_tensor_overhead() * 8 + ggml_graph_overhead(), 0);
+        ggml_init_params gparams{slot.meta.size(), slot.meta.data(), true};
+        slot.ctx.reset(ggml_init(gparams));
+        require(bool(slot.ctx), "could not allocate MTP projection graph context");
+        slot.input = ggml_new_tensor_2d(slot.ctx.get(), GGML_TYPE_F32, width, count);
+        ggml_set_input(slot.input);
+        ggml_tensor * logits = ggml_mul_mat(slot.ctx.get(), out_weight, slot.input);
+        if (out_bias) {
+            logits = ggml_add(slot.ctx.get(), logits, out_bias);
+        }
+        slot.logits = logits;
+        ggml_set_output(slot.logits);
+        slot.graph = ggml_new_graph(slot.ctx.get());
+        ggml_build_forward_expand(slot.graph, slot.logits);
+        require(ggml_gallocr_alloc_graph(out_galloc, slot.graph),
+                "could not allocate MTP projection compute graph");
+    }
+
+    // Fallback output for uncached projection shapes; the cached fast path
+    // returns the backend tensor rows directly with no copy.
+    std::vector<float> proj_flat_;
+
+    const float * run_projection(const std::vector<float> & hiddens,
+                                 int count, int vocabulary, int threads) {
         require(count > 0 && hiddens.size() == static_cast<size_t>(count) * width,
                 "invalid MTP hidden batch size");
         ensure_output_projection();
         require(vocabulary > 0 && vocabulary <= out_rows, "output projection vocabulary mismatch");
-        if (out_set_n_threads && out_threads != threads) {
-            out_set_n_threads(out_backend, threads);
-            out_threads = threads;
+        // The output projection is a wide row-partitioned matmul plus bias:
+        // every output element is computed by exactly one thread with the same
+        // operation order, so the thread count changes speed but never the
+        // values. Measured scaling saturates around 6-8 threads and degrades
+        // past that (atomic chunk dispatch + barriers dominate; 24 threads
+        // were ~2x slower than 8), so cap there instead of at core count.
+        // SHINO_MTP_THREADS overrides for scaling experiments.
+        const char * mtp_threads_env = std::getenv("SHINO_MTP_THREADS");
+        const int hw = static_cast<int>(std::thread::hardware_concurrency());
+        int proj_threads = std::max(threads, std::min(8, std::max(4, hw)));
+        if (mtp_threads_env != nullptr && mtp_threads_env[0] != '\0') {
+            proj_threads = std::max(1, std::atoi(mtp_threads_env));
         }
-        std::vector<uint8_t> meta(ggml_tensor_overhead() * 8 + ggml_graph_overhead());
-        ggml_init_params gparams{meta.size(), meta.data(), true};
-        std::unique_ptr<ggml_context, decltype(&ggml_free)> gctx(ggml_init(gparams), ggml_free);
-        require(bool(gctx), "could not allocate MTP projection graph context");
-        ggml_tensor * input = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, width, count);
-        ggml_set_input(input);
-        ggml_tensor * logits = ggml_mul_mat(gctx.get(), out_weight, input);
-        if (out_bias) {
-            logits = ggml_add(gctx.get(), logits, out_bias);
+        if (out_set_n_threads && out_threads != proj_threads) {
+            out_set_n_threads(out_backend, proj_threads);
+            out_threads = proj_threads;
         }
-        ggml_set_output(logits);
-        ggml_cgraph * graph = ggml_new_graph(gctx.get());
-        ggml_build_forward_expand(graph, logits);
-        require(ggml_gallocr_alloc_graph(out_galloc, graph),
-                "could not allocate MTP projection compute graph");
-        ggml_backend_tensor_set(input, hiddens.data(), 0,
+        // Static N-tiled MTP projection: each output element is computed by
+        // exactly one lane with ggml's own per-row vec_dot (same trait
+        // lookups the graph path uses), so the values match the graph result
+        // bit-exactly while avoiding per-chunk atomic dispatch and extra
+        // barriers. Falls back to the graph path for exotic configs.
+        // SHINO_MTP_STATIC=0 forces the graph path (debugging / ablation).
+        {
+            const auto * tt0 = ggml_get_type_traits_cpu(out_weight->type);
+            bool use_static = (tt0 != nullptr && tt0->vec_dot != nullptr);
+            const auto * ttv = use_static ? ggml_get_type_traits_cpu(tt0->vec_dot_type) : nullptr;
+            use_static = use_static && ttv != nullptr && ttv->from_float != nullptr;
+            const float * bias_f32 = nullptr;
+            if (use_static && out_bias != nullptr) {
+                if (out_bias->type == GGML_TYPE_F32) {
+                    bias_f32 = static_cast<const float *>(out_bias->data);
+                } else {
+                    use_static = false;
+                }
+            }
+            const char * force_graph = std::getenv("SHINO_MTP_STATIC");
+            if (force_graph != nullptr && force_graph[0] != '\0' && std::atoi(force_graph) == 0) {
+                use_static = false;
+            }
+            if (use_static) {
+                const size_t hq_row = ggml_row_size(ttv->vec_dot_type, static_cast<size_t>(width));
+                const size_t w_stride = ggml_row_size(out_weight->type, static_cast<size_t>(width));
+                if (proj_hq_.size() < static_cast<size_t>(count) * hq_row) {
+                    proj_hq_.resize(static_cast<size_t>(count) * hq_row);
+                }
+                const size_t needed = static_cast<size_t>(count) * static_cast<size_t>(out_rows);
+                if (proj_custom_.size() < needed) proj_custom_.resize(needed);
+                for (int i = 0; i < count; ++i) {
+                    ttv->from_float(hiddens.data() + static_cast<size_t>(i) * width,
+                                    proj_hq_.data() + static_cast<size_t>(i) * hq_row, width);
+                }
+                float * flat = proj_custom_.data();
+                const char * wdata = static_cast<const char *>(out_weight->data);
+                int lanes = proj_threads;
+                if (lanes < 1) lanes = 1;
+                if (lanes > 8) lanes = 8;
+                proj_pool_.run(static_cast<int>(out_rows), lanes, [&](int v) {
+                    for (int i = 0; i < count; ++i) {
+                        float s = 0.0f;
+                        tt0->vec_dot(width, &s, 0,
+                                     proj_hq_.data() + static_cast<size_t>(i) * hq_row, 0,
+                                     wdata + static_cast<size_t>(v) * w_stride, 0, 1);
+                        if (bias_f32) s += bias_f32[v];
+                        flat[static_cast<size_t>(i) * static_cast<size_t>(out_rows) + static_cast<size_t>(v)] = s;
+                    }
+                });
+                return flat;
+            }
+        }
+        // Graph fallback path (identical results; used when static is
+        // unavailable): reuse cached graphs by (count, vocabulary).
+        bool cached = false;
+        MtpGraph * active = nullptr;
+        MtpGraph fresh;
+        if (count >= 1 && count <= 4) {
+            MtpGraph & slot = proj_cache_[count - 1];
+            if (!slot.graph || slot.vocabulary != vocabulary) {
+                build_projection(slot, count);
+                slot.vocabulary = vocabulary;
+            }
+            active = &slot;
+            cached = true;
+        } else {
+            build_projection(fresh, count);
+            fresh.vocabulary = vocabulary;
+            active = &fresh;
+        }
+        ggml_backend_tensor_set(active->input, hiddens.data(), 0,
                                 static_cast<size_t>(count) * width * sizeof(float));
-        require(ggml_backend_graph_compute(out_backend, graph) == GGML_STATUS_SUCCESS,
+        require(ggml_backend_graph_compute(out_backend, active->graph) == GGML_STATUS_SUCCESS,
                 "MTP output projection compute failed");
-        std::vector<float> flat(static_cast<size_t>(count) * out_rows);
-        ggml_backend_tensor_get(logits, flat.data(), 0, flat.size() * sizeof(float));
-        std::vector<std::vector<float>> result;
-        result.reserve(count);
-        for (int i = 0; i < count; ++i) {
-            const float * row = flat.data() + static_cast<size_t>(i) * out_rows;
-            result.emplace_back(row, row + vocabulary);
+        const float * result;
+        if (!cached) {
+            const size_t needed = static_cast<size_t>(count) * out_rows;
+            if (proj_flat_.size() < needed) proj_flat_.resize(needed);
+            float * flat = proj_flat_.data();
+            ggml_backend_tensor_get(active->logits, flat, 0, needed * sizeof(float));
+            result = flat;
+        } else {
+            // Same values the copy produced, minus count*rows floats of traffic
+            // per round: the CPU backend keeps tensor data in host memory and the
+            // caller consumes the rows before the next call overwrites them.
+            result = static_cast<const float *>(active->logits->data);
         }
         return result;
     }
@@ -313,6 +524,9 @@ private:
 
     bool inkling_input = false;
     std::ifstream file;
+    std::vector<char> io_buf;
+    std::unordered_map<llama_token, std::vector<float>> emb_cache;
+    std::unordered_map<llama_token, std::vector<float>> norm_cache;
     std::vector<float> embedding_norm;
     float embedding_epsilon = 0.0f;
     int64_t rows = 0;
@@ -328,6 +542,12 @@ private:
     ggml_tensor * out_bias = nullptr;
     int64_t out_rows = 0;
     int out_threads = 0;
+    std::array<MtpGraph, 4> proj_cache_;
+    // Static-partition N-tiled projection: same ggml vec_dot math per
+    // element, disjoint writes, no per-chunk atomics. Reused across rounds.
+    MtpPool proj_pool_;
+    std::vector<uint8_t> proj_hq_;
+    std::vector<float> proj_custom_;
 };
 
 using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
@@ -438,26 +658,25 @@ static std::vector<float> automatic_tensor_split(const ModelLayout & layout,
     for (int i = 0; i < layers; ++i) {
         prefix[i + 1] = prefix[i] + static_cast<double>(layout.layer_bytes[i]);
     }
-    const auto group_bytes = [&](size_t device, int begin, int end) {
-        return prefix[end] - prefix[begin] +
-            (device + 1 == count ? static_cast<double>(layout.output_bytes) : 0.0);
-    };
     const double unset = std::numeric_limits<double>::lowest();
-    std::vector<std::vector<double>> best(count + 1, std::vector<double>(layers + 1, unset));
+    std::vector<double> prev(layers + 1, unset), cur(layers + 1, unset);
     std::vector<std::vector<int>> cut(count + 1, std::vector<int>(layers + 1, -1));
-    best[0][0] = std::numeric_limits<double>::max();
+    prev[0] = std::numeric_limits<double>::max();
     for (size_t device = 1; device <= count; ++device) {
+        std::fill(cur.begin(), cur.end(), unset);
+        const double free = usable[device - 1];
+        const double tail = device == count ? static_cast<double>(layout.output_bytes) : 0.0;
         for (int end = 0; end <= layers; ++end) {
             for (int begin = 0; begin <= end; ++begin) {
-                if (best[device - 1][begin] == unset) continue;
-                const double score = std::min(best[device - 1][begin],
-                    usable[device - 1] - group_bytes(device - 1, begin, end));
-                if (score > best[device][end]) {
-                    best[device][end] = score;
+                if (prev[begin] == unset) continue;
+                const double score = std::min(prev[begin], free - (prefix[end] - prefix[begin] + tail));
+                if (score > cur[end]) {
+                    cur[end] = score;
                     cut[device][end] = begin;
                 }
             }
         }
+        prev.swap(cur);
     }
     std::vector<int> ends(count, 0);
     int end = layers;
@@ -573,11 +792,6 @@ public:
         llama_synchronize(ctx.get());
     }
 
-    json state_footprint() const {
-        return {{"positions", position}, {"capacity_positions", llama_n_ctx(ctx.get())},
-                {"serialized_sequence_bytes", llama_state_seq_get_size(ctx.get(), 0)}};
-    }
-
     void step(llama_token token) {
         append(&token, 1);
     }
@@ -586,33 +800,30 @@ public:
         if (count <= 0) {
             return;
         }
-        if (embeddings_enabled && count > 1) {
+        // Intermediate tokens never need stored hidden states; evaluate only
+        // the tail with embeddings enabled so one path covers both cases.
+        const bool split_tail = embeddings_enabled && count > 1;
+        if (split_tail) {
             capture_projected_hidden = false;
             llama_set_embeddings(ctx.get(), false);
-            const int intermediate = count - 1;
-            for (int start = 0; start < intermediate; start += batch_size) {
-                llama_batch_ext_clear(batch.get());
-                const int length = std::min(batch_size, intermediate - start);
-                for (int i = 0; i < length; ++i) {
-                    attach(llama_batch_ext_add_token(batch.get(), 0, tokens[start + i]));
-                }
-                evaluate(length - 1);
-            }
-            capture_projected_hidden = use_projected_hidden;
-            llama_set_embeddings(ctx.get(), !use_projected_hidden);
-            llama_batch_ext_clear(batch.get());
-            attach(llama_batch_ext_add_token(batch.get(), 0, tokens[count - 1]));
-            evaluate(0);
-            return;
         }
-        for (int start = 0; start < count; start += batch_size) {
+        const int intermediate = split_tail ? count - 1 : count;
+        for (int start = 0; start < intermediate; start += batch_size) {
             llama_batch_ext_clear(batch.get());
-            const int length = std::min(batch_size, count - start);
+            const int length = std::min(batch_size, intermediate - start);
             for (int i = 0; i < length; ++i) {
                 attach(llama_batch_ext_add_token(batch.get(), 0, tokens[start + i]));
             }
             evaluate(length - 1);
         }
+        if (!split_tail) {
+            return;
+        }
+        capture_projected_hidden = use_projected_hidden;
+        llama_set_embeddings(ctx.get(), !use_projected_hidden);
+        llama_batch_ext_clear(batch.get());
+        attach(llama_batch_ext_add_token(batch.get(), 0, tokens[count - 1]));
+        evaluate(0);
     }
 
     void append_draft(const llama_token * tokens, int count) {
@@ -625,14 +836,27 @@ public:
         evaluate(count - 1);
     }
 
-    std::vector<std::vector<float>> verify_batch(const llama_token * tokens, int count, int vocabulary) {
+    // Zero-copy verification row access: call append_draft first, then read
+    // rows directly instead of copying them into a flat buffer. Pointers stay
+    // valid until the next evaluation; the caller consumes them immediately in
+    // the softmax phase, while later phases use owned distributions.
+    const float * verify_row(int index) {
+        const float * scores = llama_get_logits_ith(ctx.get(), index);
+        require(scores != nullptr, "runtime did not return verification batch logits");
+        return scores;
+    }
+
+    // Copy-free greedy verification: argmax directly off the logits rows.
+    std::vector<llama_token> verify_argmax(const llama_token * tokens, int count, int vocabulary) {
         append_draft(tokens, count);
-        std::vector<std::vector<float>> result;
+        std::vector<llama_token> result;
         result.reserve(count);
         for (int i = 0; i < count; ++i) {
             const float * scores = llama_get_logits_ith(ctx.get(), i);
             require(scores != nullptr, "runtime did not return verification batch logits");
-            result.emplace_back(scores, scores + vocabulary);
+            const auto best = std::max_element(scores, scores + vocabulary);
+            require(std::isfinite(*best), "model returned a non-finite logit");
+            result.push_back(static_cast<llama_token>(best - scores));
         }
         return result;
     }
@@ -641,39 +865,6 @@ public:
         return discard_after(pos);
     }
 
-    json teacher_rows(const std::vector<llama_token> & tokens, const std::vector<int> & positions,
-                      int vocabulary, std::vector<float> & normalized) {
-        json rows = json::array();
-        size_t next = 0;
-        for (int start = 0; start < static_cast<int>(tokens.size()) && next < positions.size();
-             start += batch_size) {
-            llama_batch_ext_clear(batch.get());
-            const int length = std::min(batch_size, static_cast<int>(tokens.size()) - start);
-            const size_t first = next;
-            for (int i = 0; i < length; ++i) {
-                attach(llama_batch_ext_add_token(batch.get(), 0, tokens[start + i]));
-                if (next < positions.size() && positions[next] == start + i + 1) {
-                    require(llama_batch_ext_set_output_logits(batch.get(), i, true),
-                            "could not request teacher logits");
-                    ++next;
-                }
-            }
-            normalized.clear();
-            evaluate(length - 1);
-            const size_t output_rows = next - first + (next == first || positions[next - 1] != start + length);
-            require(normalized.size() == output_rows * width, "unexpected native teacher state shape");
-            for (size_t row = first; row < next; ++row) {
-                const int offset = positions[row] - start - 1;
-                const float * scores = llama_get_logits_ith(ctx.get(), offset);
-                const float * hidden = normalized.data() + (row - first) * width;
-                require(scores, "missing native teacher logits");
-                rows.push_back({{"position", positions[row]},
-                                {"logits", std::vector<float>(scores, scores + vocabulary)},
-                                {"hidden", std::vector<float>(hidden, hidden + width)}});
-            }
-        }
-        return rows;
-    }
 
     bool discard_after(llama_pos first_rejected) {
         if (!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, first_rejected, -1)) {
@@ -1256,9 +1447,11 @@ public:
                 break;
             }
         }
-        const bool focused_reference = std::count_if(records.begin(), records.end(), [&](const Record & record) {
-            return record.has_reference && record.end <= bridge && !record.excluded && record.terms;
-        }) >= 2;
+        // Fewer than two reference-bearing records can never focus the search.
+        const bool focused_reference = reference_records >= 2 &&
+            std::count_if(records.begin(), records.end(), [&](const Record & record) {
+                return record.has_reference && record.end <= bridge && !record.excluded && record.terms;
+            }) >= 2;
         for (int slot = 0; slot < 3; ++slot) {
             double best = 0;
             size_t found = records.size();
@@ -1402,27 +1595,51 @@ private:
             }
         }
 
-        // Helper for "<start>user\n...<end>" single-token special templates (ChatML, Gemma).
-        const auto match_role_newline = [&](UserSpan::Kind kind, std::string_view start_text,
-                                            std::string_view end_text) -> UserSpan {
+        // Single-token "<start>user\n...<end>" headers (ChatML, Gemma) and the
+        // two-token Llama-3 "<start>user<mid>" header share one backward scan.
+        // A non-empty mid selects the Llama-3 header style.
+        const auto match_special = [&](UserSpan::Kind kind, std::string_view start_text,
+                                       std::string_view end_text, std::string_view mid_text) -> UserSpan {
             const auto start_tok = marker(start_text);
             if (start_tok == LLAMA_TOKEN_NULL) return {};
             const auto end_tok = marker(end_text);
+            const auto mid_tok = mid_text.empty() ? LLAMA_TOKEN_NULL : marker(mid_text);
+            if (!mid_text.empty() && mid_tok == LLAMA_TOKEN_NULL) return {};
             for (int i = length - 1; i >= 0; --i) {
                 if (prompt[i] != start_tok) continue;
-                std::string header;
                 int body = -1;
-                for (int j = i + 1; j < length && header.size() < 24; ++j) {
-                    if (llama_vocab_is_control(vocab, prompt[j])) break;
-                    const auto p = piece(prompt[j]);
-                    header += p;
-                    const auto nl = header.find('\n');
-                    if (nl != std::string::npos) {
-                        if (trim_spaces(std::string_view(header.data(), nl)) == "user") {
-                            const auto local_nl = p.find('\n');
-                            body = (local_nl != std::string::npos && local_nl + 1 < p.size()) ? j : j + 1;
+                if (mid_text.empty()) {
+                    std::string header;
+                    for (int j = i + 1; j < length && header.size() < 24; ++j) {
+                        if (llama_vocab_is_control(vocab, prompt[j])) break;
+                        const auto q = piece(prompt[j]);
+                        header += q;
+                        const auto nl = header.find('\n');
+                        if (nl != std::string::npos) {
+                            if (trim_spaces(std::string_view(header.data(), nl)) == "user") {
+                                const auto local_nl = q.find('\n');
+                                body = (local_nl != std::string::npos && local_nl + 1 < q.size()) ? j : j + 1;
+                            }
+                            break;
                         }
-                        break;
+                    }
+                } else {
+                    std::string role;
+                    int header_end = -1;
+                    for (int j = i + 1; j < std::min(length, i + 16); ++j) {
+                        if (prompt[j] == mid_tok) {
+                            header_end = j;
+                            break;
+                        }
+                        if (llama_vocab_is_control(vocab, prompt[j])) break;
+                        role += piece(prompt[j]);
+                    }
+                    if (header_end >= 0 && trim_spaces(role) == "user") {
+                        body = header_end + 1;
+                        while (body < length && !llama_vocab_is_control(vocab, prompt[body]) &&
+                               piece(prompt[body]).find_first_not_of(" \t\r\n") == std::string::npos) {
+                            ++body;
+                        }
                     }
                 }
                 if (body >= 0) {
@@ -1439,58 +1656,17 @@ private:
             return {};
         };
 
-        // 2. ChatML (Qwen2 / Qwen3) special tokens.
-        if (auto found = match_role_newline(UserSpan::Kind::chatml, "<|im_start|>", "<|im_end|>");
-            found.kind != UserSpan::Kind::none) {
-            return found;
-        }
-
-        // 3. Llama-3 special tokens.
-        const auto l3_start = marker("<|start_header_id|>");
-        const auto l3_end = marker("<|end_header_id|>");
-        if (l3_start != LLAMA_TOKEN_NULL && l3_end != LLAMA_TOKEN_NULL) {
-            const auto l3_eot = marker("<|eot_id|>");
-            for (int i = length - 1; i >= 0; --i) {
-                if (prompt[i] != l3_start) continue;
-                std::string role;
-                int header_end = -1;
-                const int scan_limit = std::min(length, i + 16);
-                for (int j = i + 1; j < scan_limit; ++j) {
-                    if (prompt[j] == l3_end) {
-                        header_end = j;
-                        break;
-                    }
-                    if (llama_vocab_is_control(vocab, prompt[j])) break;
-                    role += piece(prompt[j]);
-                }
-                if (header_end >= 0 && trim_spaces(role) == "user") {
-                    int body = header_end + 1;
-                    while (body < length && !llama_vocab_is_control(vocab, prompt[body]) &&
-                           piece(prompt[body]).find_first_not_of(" \t\r\n") == std::string::npos) {
-                        ++body;
-                    }
-                    int content_end = length;
-                    for (int k = body; k < length; ++k) {
-                        if ((l3_eot != LLAMA_TOKEN_NULL && prompt[k] == l3_eot) || prompt[k] == l3_start) {
-                            content_end = k;
-                            break;
-                        }
-                    }
-                    return {UserSpan::Kind::llama3, i, body, content_end};
-                }
-            }
-        }
-
-        // 4. Gemma special tokens.
-        if (auto found = match_role_newline(UserSpan::Kind::gemma, "<start_of_turn>", "<end_of_turn>");
-            found.kind != UserSpan::Kind::none) {
-            return found;
-        }
-
-        // Gemma 4 renamed the role delimiters while retaining the same framing.
-        if (auto found = match_role_newline(UserSpan::Kind::gemma, "<|turn>", "<turn|>");
-            found.kind != UserSpan::Kind::none) {
-            return found;
+        // 2-4. Special-token user turns, latest first: ChatML, Llama-3, Gemma, Gemma 4.
+        struct SpecialTemplate { UserSpan::Kind kind; const char *start, *end, *mid; };
+        static constexpr SpecialTemplate special_templates[] = {
+            {UserSpan::Kind::chatml, "<|im_start|>", "<|im_end|>", ""},
+            {UserSpan::Kind::llama3, "<|start_header_id|>", "<|eot_id|>", "<|end_header_id|>"},
+            {UserSpan::Kind::gemma, "<start_of_turn>", "<end_of_turn>", ""},
+            {UserSpan::Kind::gemma, "<|turn>", "<turn|>", ""},
+        };
+        for (const auto & tmpl : special_templates) {
+            auto found = match_special(tmpl.kind, tmpl.start, tmpl.end, tmpl.mid);
+            if (found.kind != UserSpan::Kind::none) return found;
         }
 
         // 5. Text-level chat template fallback + plain-text fallback.
@@ -1546,26 +1722,16 @@ private:
             return {kind, token_at_byte(pos), token_after_byte(body_byte), token_after_byte(end_byte)};
         };
 
-        if (auto found = match_text_template(UserSpan::Kind::chatml, "<|im_start|>user\n",
-                                             "<|im_start|>user\r\n", "<|im_end|>", "<|im_start|>", false);
-            found.kind != UserSpan::Kind::none) {
-            return found;
-        }
-        if (auto found = match_text_template(UserSpan::Kind::llama3, "<|start_header_id|>user<|end_header_id|>",
-                                             "", "<|eot_id|>", "<|start_header_id|>", true);
-            found.kind != UserSpan::Kind::none) {
-            return found;
-        }
-        if (auto found = match_text_template(UserSpan::Kind::gemma, "<start_of_turn>user\n",
-                                             "<start_of_turn>user\r\n", "<end_of_turn>", "<start_of_turn>", false);
-            found.kind != UserSpan::Kind::none) {
-            return found;
-        }
-
-        if (auto found = match_text_template(UserSpan::Kind::gemma, "<|turn>user\n",
-                                             "<|turn>user\r\n", "<turn|>", "<|turn>", false);
-            found.kind != UserSpan::Kind::none) {
-            return found;
+        struct TextTemplate { UserSpan::Kind kind; const char *open_a, *open_b, *close_a, *close_b; bool ws; };
+        static constexpr TextTemplate text_templates[] = {
+            {UserSpan::Kind::chatml, "<|im_start|>user\n", "<|im_start|>user\r\n", "<|im_end|>", "<|im_start|>", false},
+            {UserSpan::Kind::llama3, "<|start_header_id|>user<|end_header_id|>", "", "<|eot_id|>", "<|start_header_id|>", true},
+            {UserSpan::Kind::gemma, "<start_of_turn>user\n", "<start_of_turn>user\r\n", "<end_of_turn>", "<start_of_turn>", false},
+            {UserSpan::Kind::gemma, "<|turn>user\n", "<|turn>user\r\n", "<turn|>", "<|turn>", false},
+        };
+        for (const auto & tmpl : text_templates) {
+            auto found = match_text_template(tmpl.kind, tmpl.open_a, tmpl.open_b, tmpl.close_a, tmpl.close_b, tmpl.ws);
+            if (found.kind != UserSpan::Kind::none) return found;
         }
 
         // Plain-text fallback: strip trailing "Answer:" / "assistant:" cue if present.
@@ -1676,6 +1842,7 @@ private:
     void build_records(int begin, int end) {
         record_prompt_end = end;
         records.clear();
+        reference_records = 0;
         // Cache token pieces once, including newlines. Never re-tokenize
         // normalized text as evidence.
         std::unordered_map<llama_token,std::string> cache;
@@ -1775,6 +1942,7 @@ private:
                 return raw.find(ref) != std::string::npos;
             });
             records.push_back({a,b,terms,score,excluded,has_reference});
+            reference_records += (has_reference && !excluded && terms) ? 1 : 0;
         }
     }
 
@@ -1823,6 +1991,7 @@ private:
     double best_score = 0;
     json restored_ranges = json::array();
     int record_prompt_end = -1;
+    int reference_records = 0;
     std::array<double,32> record_weights{};
     std::vector<Record> records;
 };
@@ -1842,15 +2011,14 @@ public:
             allowed.push_back(start[position]);
         }
         const auto token = session.sample(sampler, vocabulary, allowed, output_index);
-        const auto complete = [&](const auto & start) {
-            return start[position] == token && start.size() == position + 1;
-        };
-        if (std::any_of(starts.begin(), starts.end(), complete)) {
+        bool done = false;
+        starts.erase(std::remove_if(starts.begin(), starts.end(), [&](const auto & start) {
+            const bool keep = start[position] == token;
+            done = done || (keep && start.size() == position + 1);
+            return !keep;
+        }), starts.end());
+        if (done) {
             starts.clear();
-        } else {
-            starts.erase(std::remove_if(starts.begin(), starts.end(), [&](const auto & start) {
-                return start[position] != token;
-            }), starts.end());
         }
         ++position;
         return token;
@@ -2222,220 +2390,6 @@ public:
 
     llama_model * get() const { return model.get(); }
 
-    json retrofit_study(const std::vector<llama_token> & prompt, llama_token target, int threads,
-                        bool study_retention = false) {
-        require(bool(retrofit), "study requires a retrofit manifest");
-        const auto * vocab = llama_model_get_vocab(model.get());
-        json scores;
-        generate_retrofit(*retrofit, weights, model.get(), prompt, 1, threads,
-                          nullptr, {}, {}, {}, &scores, target, nullptr, false, nullptr, study_retention);
-        Session flat(model.get(), prompt.size(), threads, false);
-        flat.append(prompt.data(), prompt.size());
-        scores["flat"] = retrofit_token_score(flat.logits(llama_vocab_n_tokens(vocab)), target);
-        for (auto & score : scores) {
-            const auto token = score.at("argmax").get<llama_token>();
-            score["argmax_text"] = detokenize(vocab, {token}, true);
-        }
-        return {{"tokens", prompt.size()}, {"target", target}, {"scores", scores},
-                {"target_text", detokenize(vocab, {target}, true)}};
-    }
-
-    json probe_state_footprint(const std::vector<llama_token> & prompt, int budget, int threads, bool reference) {
-        if (reference) {
-            Session flat(model.get(), prompt.size() + budget, threads, false);
-            const auto started = std::chrono::steady_clock::now();
-            flat.append(prompt.data(), prompt.size());
-            flat.synchronize();
-            const auto prefilled = std::chrono::steady_clock::now();
-            return {{"mode", "original_gguf"}, {"prompt_tokens", prompt.size()},
-                    {"prefill_seconds", std::chrono::duration<double>(prefilled - started).count()},
-                    {"sessions", {{"flat", flat.state_footprint()}}}, {"retained_latent_bytes", 0}};
-        }
-        require(bool(retrofit), "state footprint requires a retrofit manifest");
-        json study;
-        generate_retrofit(*retrofit, weights, model.get(), prompt, budget, threads,
-                          nullptr, {}, {}, {}, nullptr, LLAMA_TOKEN_NULL, &study);
-        return study;
-    }
-
-    json probe_first_transition(const std::vector<llama_token> & tokens, int split, int threads) {
-        require(bool(retrofit) && tokens.size() == static_cast<size_t>(retrofit->levels.front().chunk) &&
-                    split > 0 && split < tokens.size(),
-                "first transition requires exactly one chunk and a split inside it");
-        const auto * vocab = llama_model_get_vocab(model.get());
-        const int vocabulary = llama_vocab_n_tokens(vocab);
-        require(std::all_of(tokens.begin(), tokens.end(), [&](llama_token token) {
-            return token >= 0 && token < vocabulary;
-        }), "first transition input contains an invalid token");
-        const std::vector<llama_token> prefix(tokens.begin(), tokens.begin() + split);
-        const std::vector<llama_token> forced(tokens.begin() + split, tokens.end());
-        require(std::none_of(forced.begin(), forced.end(), [&](llama_token token) {
-            return llama_vocab_is_eog(vocab, token);
-        }), "forced continuation must not contain end-of-generation tokens");
-        json transition;
-        auto generated = generate_retrofit(*retrofit, weights, model.get(), prefix, forced.size() + 1, threads,
-                                           nullptr, {}, {}, {forced}, nullptr, LLAMA_TOKEN_NULL, nullptr, false,
-                                           &transition);
-        const auto emitted = generated.at("tokens").get<std::vector<llama_token>>();
-        require(!transition.is_null() && emitted.size() == forced.size() + 1 &&
-                    std::equal(forced.begin(), forced.end(), emitted.begin()),
-                "first transition did not consume the forced continuation");
-        auto prefilled = first_retrofit_logits(tokens, threads);
-        Session reference(model.get(), tokens.size(), threads, false);
-        reference.append(tokens.data(), tokens.size());
-        const auto logits = reference.logits(vocabulary);
-        const auto target = static_cast<llama_token>(std::max_element(logits.begin(), logits.end()) - logits.begin());
-        const auto learned = prefilled.at("local_prefix").get<RetrofitHierarchy::Rows>();
-        Session local(model.get(), learned.size() + 8, threads, false);
-        json boundary_context = json::object();
-        for (const int retained : {1, 4, 8}) {
-            if (tokens.size() < static_cast<size_t>(retained)) {
-                continue;
-            }
-            RetrofitHierarchy::Rows suffix;
-            for (auto token = tokens.end() - retained; token != tokens.end(); ++token) {
-                suffix.push_back(weights.normalized_embedding(*token));
-            }
-            auto conditioned = learned;
-            conditioned.insert(conditioned.end(), suffix.begin(), suffix.end());
-            local.reset();
-            local.append_latents(conditioned);
-            auto with_condition = local.logits(vocabulary);
-            local.reset();
-            local.append_latents(suffix);
-            boundary_context[std::to_string(retained)] = {
-                {"condition_and_suffix", with_condition}, {"suffix_only", local.logits(vocabulary)}};
-        }
-        return {{"tokens", tokens}, {"split", split}, {"incremental", std::move(transition)},
-                {"prefilled", {{"logits", prefilled.at("logits")},
-                               {"preceding_parent", prefilled.at("preceding_parent")}}},
-                {"reference_logits", logits}, {"reference_argmax", target},
-                {"boundary_context", std::move(boundary_context)},
-                {"parent_variants", retrofit_study(tokens, target, threads)}};
-    }
-
-    json probe_pair_choice(const std::vector<llama_token> & tokens, const std::array<llama_token, 2> & choices,
-                          int threads, bool reference) {
-        const int vocabulary = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
-        const auto valid = [vocabulary](llama_token token) { return token >= 0 && token < vocabulary; };
-        require(!tokens.empty() && std::all_of(tokens.begin(), tokens.end(), valid) &&
-                    choices[0] != choices[1] && std::all_of(choices.begin(), choices.end(), valid),
-                "invalid paired choice tokens");
-        std::vector<float> logits;
-        if (reference) {
-            Session flat(model.get(), tokens.size(), threads, false);
-            flat.append(tokens.data(), tokens.size());
-            logits = flat.logits(vocabulary);
-        } else {
-            require(bool(retrofit), "paired choice requires a retrofit manifest");
-            json diagnostic;
-            generate_retrofit(*retrofit, weights, model.get(), tokens, 1, threads, nullptr, {}, {}, {},
-                              &diagnostic);
-            logits = diagnostic.at("logits").get<std::vector<float>>();
-        }
-        return {{"input_tokens", tokens.size()}, {"choices", choices},
-                {"correct", retrofit_token_score(logits, choices[0])},
-                {"alternative", retrofit_token_score(logits, choices[1])},
-                {"correct_log_odds", double(logits[choices[0]]) - logits[choices[1]]}};
-    }
-
-    json probe_without_initial_prefix(const std::vector<llama_token> & prompt, int budget, int threads,
-                                      llama_sampler * sampler, const TextBoundary & boundary,
-                                      ResponseStarts starts) {
-        require(bool(retrofit), "initial prefix ablation requires a retrofit");
-        auto result = generate_retrofit(*retrofit, weights, model.get(), prompt, budget, threads, sampler,
-                                        boundary, {}, std::move(starts), nullptr, LLAMA_TOKEN_NULL, nullptr, true);
-        result["initial_prefix_ablated"] = true;
-        return result;
-    }
-
-    json probe_local_start_logits(const std::vector<llama_token> & prompt, int threads) {
-        require(bool(retrofit) && !prompt.empty(), "local start probe requires a retrofit and input");
-        const auto & fine = retrofit->levels.front();
-        require(prompt.size() < static_cast<size_t>(fine.chunk), "input already contains a complete chunk");
-        const int vocabulary = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
-        RetrofitHierarchy::Rows embeddings;
-        for (const auto token : prompt) {
-            embeddings.push_back(weights.normalized_embedding(token));
-        }
-        Session local(model.get(), fine.prefix + fine.chunk, threads, false);
-        local.append(prompt.data(), prompt.size());
-        json scores = {{"token_ids", local.logits(vocabulary)}};
-        local.reset();
-        local.append_latents(embeddings);
-        scores["normalized_embeddings"] = local.logits(vocabulary);
-        local.reset();
-        local.position = fine.prefix;
-        local.append_latents(embeddings);
-        scores["position_offset"] = local.logits(vocabulary);
-        const auto with_prefix = [&](RetrofitHierarchy::Rows slots) {
-            local.reset();
-            slots.insert(slots.end(), embeddings.begin(), embeddings.end());
-            local.append_latents(slots);
-            return local.logits(vocabulary);
-        };
-        scores["zero_prefix"] = with_prefix(RetrofitHierarchy::Rows(fine.prefix,
-            RetrofitHierarchy::Row(weights.width, 0.0f)));
-        scores["learned_prefix"] = with_prefix(fine.condition(fine.start));
-        return {{"prompt_tokens", prompt.size()}, {"prefix_positions", fine.prefix}, {"scores", std::move(scores)}};
-    }
-
-    json probe_embedding_logits(const std::vector<llama_token> & prompt, int threads, bool layer_states) {
-        require(!prompt.empty() && prompt.size() <= 512, "embedding probe expects 1 to 512 input tokens");
-        const auto vocabulary = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
-        json layer_outputs = json::object();
-        const auto capture = [](ggml_tensor * tensor, bool ask, void * data) -> bool {
-            const std::string_view name(ggml_get_name(tensor));
-            const bool experts = name.substr(0, 13) == "ffn_moe_topk-" && tensor->type == GGML_TYPE_I32;
-            const bool hidden = (name.substr(0, 6) == "l_out-" || name == "result_norm" ||
-                                 name.substr(0, 8) == "ffn_inp-" || name.substr(0, 8) == "ffn_out-") &&
-                                tensor->type == GGML_TYPE_F32;
-            const bool selected = (experts || hidden) && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
-                                  tensor->nb[0] == ggml_type_size(tensor->type);
-            if (ask) {
-                return selected;
-            }
-            if (selected && experts) {
-                std::vector<int32_t> row(tensor->ne[0]);
-                ggml_backend_tensor_get(tensor, row.data(), (tensor->ne[1] - 1) * tensor->nb[1],
-                                        row.size() * sizeof(int32_t));
-                (*static_cast<json *>(data))[std::string(name)].push_back(std::move(row));
-            } else if (selected) {
-                std::vector<float> row(tensor->ne[0]);
-                ggml_backend_tensor_get(tensor, row.data(), (tensor->ne[1] - 1) * tensor->nb[1],
-                                        row.size() * sizeof(float));
-                (*static_cast<json *>(data))[std::string(name)].push_back(std::move(row));
-            }
-            return true;
-        };
-        Session tokens(model.get(), prompt.size(), threads, false, 0, 0, false,
-                       layer_states ? +capture : nullptr, &layer_outputs);
-        tokens.append(prompt.data(), prompt.size());
-        RetrofitHierarchy::Rows embeddings;
-        embeddings.reserve(prompt.size());
-        for (const auto token : prompt) {
-            embeddings.push_back(weights.normalized_embedding(token));
-        }
-        Session latents(model.get(), prompt.size(), threads, false);
-        latents.append_latents(embeddings);
-        json result = {{"input_ids", prompt}, {"token_logits", tokens.logits(vocabulary)},
-                       {"embedding_logits", latents.logits(vocabulary)}};
-        if (layer_states) {
-            result["layer_outputs"] = std::move(layer_outputs);
-        }
-        return result;
-    }
-
-    json first_retrofit_logits(const std::vector<llama_token> & prompt, int threads) {
-        require(bool(retrofit), "first-logit probe requires a retrofit manifest");
-        json diagnostic;
-        auto result = generate_retrofit(*retrofit, weights, model.get(), prompt, 1, threads,
-                                        nullptr, {}, {}, {}, &diagnostic);
-        result.update(diagnostic);
-        result["input_ids"] = prompt;
-        return result;
-    }
-
 private:
     Model load_checked(const GpuOptions & options) {
         require(weights.identity == manifest.at("source"), "source GGUF metadata changed");
@@ -2645,12 +2599,7 @@ private:
     bool cancelled = false;
 };
 
-static void worker(json config, int context, int threads, GpuOptions options, bool offline_probe = false) {
-    if (offline_probe && options.gpu) {
-        if (const char * layers = std::getenv("SHINO_PHOTON_PROBE_GPU_LAYERS")) {
-            options.gpu_layers = argument(layers, 1, 256);
-        }
-    }
+static void worker(json config, int context, int threads, GpuOptions options) {
     Runtime runtime(std::move(config), options);
     const auto * vocab = llama_model_get_vocab(runtime.get());
     const bool portable = runtime.portable_mode();
@@ -2671,7 +2620,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     std::string line;
     while (std::getline(std::cin, line)) {
         int budget;
-        bool stream, framed, stop_at_text_end, reference, omit_initial_prefix;
+        bool stream, framed, stop_at_text_end;
         std::vector<llama_token> prompt;
         RenderedUserSpan rendered;
         ResponseStarts starts;
@@ -2679,70 +2628,11 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
         uint32_t seed;
         try {
             const auto request = json::parse(line);
-            if (offline_probe && request.contains("study_pair_choices")) {
-                const auto tokens = request.at("input_ids").get<std::vector<llama_token>>();
-                const auto choices = request.at("study_pair_choices").get<std::vector<llama_token>>();
-                require(tokens.size() < context_limit && choices.size() == 2,
-                        "paired choice exceeds context or does not have two options");
-                write_json(runtime.probe_pair_choice(tokens, {choices[0], choices[1]}, threads,
-                    request.value("reference", false)));
-                continue;
-            }
-            if (offline_probe && request.contains("first_transition_split")) {
-                write_json(runtime.probe_first_transition(request.at("input_ids").get<std::vector<llama_token>>(),
-                    request.at("first_transition_split").get<int>(), threads));
-                continue;
-            }
-            if (offline_probe && request.contains("study_target_token")) {
-                const auto tokens = request.at("input_ids").get<std::vector<llama_token>>();
-                const auto target = request.at("study_target_token").get<llama_token>();
-                const int vocabulary = llama_vocab_n_tokens(vocab);
-                require(!tokens.empty() && tokens.size() < context_limit && target >= 0 && target < vocabulary &&
-                            std::all_of(tokens.begin(), tokens.end(), [vocabulary](llama_token token) {
-                                return token >= 0 && token < vocabulary;
-                            }), "invalid tokenized study request");
-                write_json(runtime.retrofit_study(tokens, target, threads,
-                                                  request.value("study_retention", false)));
-                continue;
-            }
-            if (offline_probe && request.contains("teacher_positions")) {
-                const auto positions = request.at("teacher_positions").get<std::vector<int>>();
-                const auto tokens = request.at("input_ids").get<std::vector<llama_token>>();
-                const int vocabulary = llama_vocab_n_tokens(vocab);
-                require(!positions.empty() && positions.size() <= 64 && positions.front() > 0 &&
-                            std::adjacent_find(positions.begin(), positions.end(), std::greater_equal<int>()) ==
-                                positions.end() &&
-                            positions.back() < tokens.size() && tokens.size() <= context_limit &&
-                            std::all_of(tokens.begin(), tokens.end(), [vocabulary](llama_token token) {
-                                return token >= 0 && token < vocabulary;
-                            }), "invalid native teacher request");
-                std::vector<float> normalized;
-                const auto capture = [](ggml_tensor * tensor, bool ask, void * data) -> bool {
-                    if (std::string_view(ggml_get_name(tensor)) != "result_norm") {
-                        return false;
-                    }
-                    if (!ask) {
-                        require(tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor),
-                                "unexpected native teacher state storage");
-                        auto & values = *static_cast<std::vector<float> *>(data);
-                        values.resize(ggml_nelements(tensor));
-                        ggml_backend_tensor_get(tensor, values.data(), 0, values.size() * sizeof(float));
-                    }
-                    return true;
-                };
-                Session session(runtime.get(), tokens.size() - 1, threads, false, 0, 0, false, +capture, &normalized);
-                write_json({{"rows", session.teacher_rows(
-                    {tokens.begin(), tokens.end() - 1}, positions, vocabulary, normalized)}});
-                continue;
-            }
             const auto & limit = request.at("budget");
             require(limit.is_number_integer() && limit >= 1 && limit <= INT32_MAX,
                     "invalid generation budget");
             const int requested = limit.get<int>();
             stream = request.value("stream", false);
-            reference = offline_probe && request.value("reference", false);
-            omit_initial_prefix = offline_probe && request.value("omit_initial_prefix", false);
-            require(!omit_initial_prefix || (!reference && !stream), "initial prefix ablation is offline only");
             framed = request.value("framed", false);
             stop_at_text_end = request.value("stop_at_text_end", !framed);
             temperature = request.at("temperature").get<float>();
@@ -2756,6 +2646,8 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                 require(messages.is_array() && !messages.empty() && messages.size() <= 512,
                         "invalid chat message count");
                 std::vector<std::string> roles, bodies;
+                roles.reserve(messages.size());
+                bodies.reserve(messages.size());
                 for (const auto & message : messages) {
                     const auto role = message.at("role").get<std::string>();
                     require(role == "system" || role == "user" || role == "assistant", "invalid chat role");
@@ -2763,6 +2655,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                     bodies.push_back(message.at("content").get<std::string>());
                 }
                 std::vector<llama_chat_message> chat;
+                chat.reserve(roles.size());
                 for (size_t i=0;i<roles.size();++i) chat.push_back({roles[i].c_str(),bodies[i].c_str()});
                 const auto * pattern = llama_model_chat_template(runtime.get(),nullptr);
                 if (pattern) {
@@ -2782,34 +2675,6 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
             if (portable && request.contains("rendered_user_bytes"))
                 rendered = rendered_user_span(runtime.get(), text, prompt, request["rendered_user_bytes"]);
             budget = std::min(requested, context_limit - static_cast<int>(prompt.size()));
-            if (offline_probe && request.value("state_footprint", false)) {
-                require(!stream, "state footprint is an offline diagnostic");
-                write_json(runtime.probe_state_footprint(prompt, budget, threads, reference));
-                continue;
-            }
-            if (offline_probe && request.value("embedding_logits", false)) {
-                require(!stream, "embedding parity is an offline diagnostic");
-                write_json(runtime.probe_embedding_logits(prompt, threads, request.value("layer_states", false)));
-                continue;
-            }
-            if (offline_probe && request.value("local_start_logits", false)) {
-                require(!stream, "local start parity is an offline diagnostic");
-                write_json(runtime.probe_local_start_logits(prompt, threads));
-                continue;
-            }
-            if (offline_probe && request.contains("study_continuation")) {
-                const auto joined = tokenize(runtime.get(), request.at("prompt").get<std::string>() +
-                    request.at("study_continuation").get<std::string>(), context_limit);
-                const auto offset = request.value("study_offset", 0);
-                require(!stream && offset >= 0 && joined.size() > prompt.size() + static_cast<size_t>(offset) &&
-                            std::equal(prompt.begin(), prompt.end(), joined.begin()),
-                        "invalid or retokenized study continuation");
-                const auto target_index = prompt.size() + offset;
-                prompt.assign(joined.begin(), joined.begin() + target_index);
-                write_json(runtime.retrofit_study(prompt, joined[target_index], threads,
-                                                  request.value("study_retention", false)));
-                continue;
-            }
             for (const auto & start : request.value("response_starts", std::vector<std::string>{})) {
                 const int count = -llama_tokenize(vocab, start.data(), start.size(), nullptr, 0, false, true);
                 require(count > 0, "invalid Inkling response prefix");
@@ -2839,11 +2704,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
         }
         try {
             const TextBoundary boundary = stop_at_text_end ? text_boundary : TextBoundary{};
-            auto result = omit_initial_prefix
-                ? runtime.probe_without_initial_prefix(prompt, budget, threads, sampler.get(), boundary, std::move(starts))
-                : reference
-                    ? full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts))
-                    : runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
+            auto result = runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
                                        SamplingParams{temperature, top_p, seed}, rendered);
             if (framed) {
                 result["text"] = detokenize(vocab, result.at("tokens").get<std::vector<llama_token>>(), true);

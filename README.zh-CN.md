@@ -73,6 +73,7 @@ Linux CPU 版可使用公开的 llama.cpp 源码构建。[用于基准测试的 
 - `--split-mode layer|none` 选择多 GPU 拆分方式，默认 `layer` 最稳妥；`none` 表示只用一块 GPU。
 - `--main-gpu N` 指定 `--split-mode none` 时使用的 GPU。
 - `--tensor-split W0,W1` 覆盖自动分配比例（高级）。数值对应 llama.cpp 的逻辑层数，循环层模型会扩展逻辑层，因此通常自动分配更合适。
+- 在没有 NCCL 的环境下，将能放入单卡的模型拆分到多卡可能比只用一块卡更慢（在无 NCCL 的双卡 Windows 机器上实测约慢 8%；可用 `CUDA_VISIBLE_DEVICES` 限定）。设备配置不同可能改变低位舍入，输出会有细微差别。
 
 ## macOS 环境准备（Apple Silicon CPU）
 

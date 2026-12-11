@@ -16,14 +16,10 @@ def add_arguments(parser):
 
 def arguments(args):
     options=[]
-    if args.gpu_layers is not None:
-        options+=["--gpu-layers",str(args.gpu_layers)]
-    if args.split_mode is not None:
-        options+=["--split-mode",args.split_mode]
-    if args.main_gpu is not None:
-        options+=["--main-gpu",str(args.main_gpu)]
-    if args.tensor_split is not None:
-        options+=["--tensor-split",args.tensor_split]
+    for flag,value in (("--gpu-layers",args.gpu_layers),("--split-mode",args.split_mode),
+                       ("--main-gpu",args.main_gpu),("--tensor-split",args.tensor_split)):
+        if value is not None:
+            options+=[flag,str(value)]
     return options
 
 

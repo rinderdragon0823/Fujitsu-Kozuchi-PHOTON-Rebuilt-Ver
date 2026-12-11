@@ -16,6 +16,7 @@ from gpu import add_arguments, arguments as gpu_arguments, require_gpu
 FORMATS = {"inkling2_photon","photon_hiergen"}
 PORTABLE = "photon-hiergen-portable-v1"
 DEFAULT_WORKER = Path(__file__).resolve().parent/".build"/("photon-core.exe" if os.name=="nt" else "photon-core")
+_UINT = [GGUFValueType.UINT32]
 
 
 def get(reader,key):
@@ -26,8 +27,11 @@ def get(reader,key):
 
 
 def digest(path):
+    h=hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream,"sha256").hexdigest()
+        for chunk in iter(lambda:stream.read(8*1024*1024),b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def read_source(path):
@@ -44,38 +48,44 @@ def source_readers(path):
     count=reader.get_field("split.count")
     if count is None or count.contents()==1:
         return [reader]
-    count=count.contents()
+    total=count.contents()
     match=re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.gguf",path.name,re.IGNORECASE)
-    if not match or not 2<=count<=99999 or int(match[3])!=count:
+    if not match or not 2<=total<=99999 or int(match[3])!=total:
         raise ValueError("invalid split GGUF filename or shard count")
     readers=[]
-    for index in range(count):
-        shard=path.with_name(f"{match[1]}-{index+1:05d}-of-{count:05d}{path.suffix}")
+    append=readers.append
+    for index in range(total):
+        shard=path.with_name(f"{match[1]}-{index+1:05d}-of-{total:05d}{path.suffix}")
         if not shard.is_file():
             raise ValueError(f"missing GGUF shard: {shard.name}")
         part=reader if shard==path else read_source(shard)
-        if (get(part,"split.no")!=index or get(part,"split.count")!=count
+        if (get(part,"split.no")!=index or get(part,"split.count")!=total
                 or part.endianess!=reader.endianess):
             raise ValueError(f"inconsistent GGUF shard metadata: {shard.name}")
-        readers.append(part)
+        append(part)
     expected=get(readers[0],"split.tensors.count")
-    names=[tensor.name for part in readers for tensor in part.tensors]
-    if len(names)!=expected or len(names)!=len(set(names)):
+    names={tensor.name for part in readers for tensor in part.tensors}
+    if sum(len(part.tensors) for part in readers)!=expected or len(names)!=expected:
         raise ValueError("split GGUF tensor count or names do not match the shard metadata")
     return readers
 
 
 def inspect_readers(path,readers):
     architecture=get(readers[0],"general.architecture")
-    tensors={t.name:t for reader in readers for t in reader.tensors}
-    embedding=tensors.get("token_embd.weight")
+    embedding=None
+    tensor_count=0
+    types=set()
+    for reader in readers:
+        for tensor in reader.tensors:
+            tensor_count+=1
+            types.add(tensor.tensor_type.name)
+            if tensor.name=="token_embd.weight":
+                embedding=tensor
     role=("photon_weights" if architecture in FORMATS else
           "embedding_schema_present" if embedding is not None else "unrecognized_embedding_schema")
     return {"path":str(path.resolve()),"architecture":architecture,"role":role,
             "embedding_shape":list(map(int,embedding.shape)) if embedding is not None else None,
-            "tensor_count":len(tensors),
-            "tensor_types":sorted({tensor.tensor_type.name for tensor in tensors.values()}),
-            "shards":len(readers)}
+            "tensor_count":tensor_count,"tensor_types":sorted(types),"shards":len(readers)}
 
 
 def inspect(path):
@@ -116,19 +126,14 @@ def metadata(weights):
     if not isinstance(source,str) or not re.fullmatch("[0-9a-f]{64}",source):
         raise ValueError("invalid source GGUF fingerprint in PHOTON weights")
     info={"source_sha256":source}
-    for name in ("chunk_size","prefix_tokens","training_steps","rank","prompt_tail_tokens"):
-        field=reader.get_field("photon."+name)
-        if field is None and name=="prompt_tail_tokens":
-            info[name]=0
-        elif field is None or field.types!=[GGUFValueType.UINT32]:
-            raise ValueError(f"invalid unsigned integer metadata for photon.{name}")
-        else:
-            info[name]=int(field.contents())
-    for name in ("mtp_steps","mtp_rank"):
+    for name,default in (("chunk_size",None),("prefix_tokens",None),("training_steps",None),("rank",None),
+                         ("prompt_tail_tokens",0),("mtp_steps",0),("mtp_rank","rank")):
         field=reader.get_field("photon."+name)
         if field is None:
-            info[name]=0 if name=="mtp_steps" else info["rank"]
-        elif field.types!=[GGUFValueType.UINT32]:
+            if default is None:
+                raise ValueError(f"invalid unsigned integer metadata for photon.{name}")
+            info[name]=info["rank"] if default=="rank" else default
+        elif field.types!=_UINT:
             raise ValueError(f"invalid unsigned integer metadata for photon.{name}")
         else:
             info[name]=int(field.contents())
@@ -149,16 +154,17 @@ def find_sidecar(source,explicit,directories,required_mtp_steps=0):
                 matched.append((info["training_steps"],path.resolve()))
     if not matched:
         return None
-    newest=max(step for step,_ in matched)
-    best={path for step,path in matched if step==newest}
+    newest=max(matched)[0]
+    best=[path for step,path in matched if step==newest]
     if len(best)>1:
         raise ValueError("multiple equally ranked weight files; select one with --sidecar")
-    return next(iter(best))
+    return best[0]
 
 
 def validate_weights(reader,info,width):
     chunk,prefix,rank,tail=(info[k] for k in ("chunk_size","prefix_tokens","rank","prompt_tail_tokens"))
-    mtp_steps,mtp_rank=info.get("mtp_steps",0),info.get("mtp_rank",rank)
+    mtp_steps=info.get("mtp_steps",0)
+    mtp_rank=info.get("mtp_rank",rank)
     if not (4<=chunk<=2048 and chunk%4==0 and 2<=prefix<=32 and 1<=rank<=256
             and 0<=tail<chunk and info["training_steps"]>0
             and 0<=mtp_steps<=4 and (mtp_steps==0 or 1<=mtp_rank<=256)):
@@ -181,7 +187,7 @@ def validate_weights(reader,info,width):
         if not np.isfinite(tensor.data).all():
             raise ValueError(f"PHOTON tensor photon.{name} has non-finite values")
     weights=tensors["photon.chunk_weights"].data
-    scale=tensors["photon.embedding_rms"].data.reshape(-1)[0]
+    scale=float(tensors["photon.embedding_rms"].data.reshape(-1)[0])
     if (weights<0).any() or abs(float(weights.sum(dtype=np.float64))-1.0)>=1e-4 or scale<=0:
         raise ValueError("invalid HierGen chunk weights or embedding scale")
 
@@ -199,12 +205,10 @@ def convert(args):
     if not args.sidecar and not args.sidecar_dir:
         args.sidecar_dir=[source_path.parent]
     if len(readers)==1:
-        del readers
         return convert_source(args,source_path,layout)
     with tempfile.TemporaryDirectory(prefix="photon-gguf-",dir=args.output.parent) as folder:
         merged=Path(folder)/"base.gguf"
         merge_source(readers,merged)
-        del readers
         return convert_source(args,merged,layout)
 
 
@@ -243,11 +247,11 @@ def convert_source(args,source_path,layout):
         finally:
             del reader  # Windows cannot remove a calibration file while it is mapped.
         retrieval=args.retrieval_tokens if args.retrieval_tokens is not None else 32
-        hierarchy={k:v for k,v in info.items() if k not in ("rank","mtp_rank") and (k!="mtp_steps" or v>0)}
-        hierarchy.update(weights=str(sidecar),retrieval_tokens=retrieval,
-                         tool_context_tokens=768 if inkling_profile else 0,
-                         active_turn_tokens=384 if inkling_profile else 0,
-                         weights_sha256=digest(sidecar))
+        hierarchy={k:v for k,v in info.items() if k not in ("rank","mtp_rank") and (k!="mtp_steps" or v>0)} | {
+            "weights":str(sidecar),"retrieval_tokens":retrieval,
+            "tool_context_tokens":768 if inkling_profile else 0,
+            "active_turn_tokens":384 if inkling_profile else 0,
+            "weights_sha256":digest(sidecar)}
         manifest={"format":PORTABLE,"source":parity["source"],"hierarchy":hierarchy,
                   "compatibility":{k:v for k,v in parity.items() if k!="source"}}
         if calibration:manifest["calibration"]=calibration
@@ -275,7 +279,7 @@ def calibrate(args,source,source_hash,sidecar,parity):
 
 def auto_corpus(directory,chunk,maximum,worker,source):
     import random
-    from calibration_data import encode_examples
+    from calibration_data import WorkerTokenizer
 
     rng=random.Random(1778)
     codes=[]
@@ -283,10 +287,6 @@ def auto_corpus(directory,chunk,maximum,worker,source):
         code=rng.randrange(100,1000)
         if code not in codes:
             codes.append(code)
-
-    # Vary fact placement across start, middle, and late archive positions and
-    # rotate short factual note, status log, and multi-detail record templates
-    # so pooling weights and salience do not overfit to position 0 of one string.
     templates=(
         ("Note: the active package code is {code}.\n",
          "Item {i}: review complete.\n",
@@ -298,43 +298,34 @@ def auto_corpus(directory,chunk,maximum,worker,source):
          "Entry {i}: archive synced.\n",
          "Question: What is the ready batch number?\nAnswer:\n"),
     )
-
     if not 4<=chunk<=2048 or maximum<=chunk:
         raise ValueError("automatic calibration requires a chunk of 4–2048 tokens and room for its answer")
     low,high=0,chunk
     lines=chunk//5+2
-    while low<=high:
-        rows=[]
-        for index,code in enumerate(codes):
-            fact_fmt,filler_fmt,question=templates[(index+index//3)%len(templates)]
-            slot=index%3
-            if slot==0:
-                before=0
-            elif slot==1:
-                before=lines//2
+    with WorkerTokenizer(worker,source) as tokenizer:
+        while low<=high:
+            rows=[]
+            for index,code in enumerate(codes):
+                fact_fmt,filler_fmt,question=templates[(index+index//3)%3]
+                before=(0,lines//2,lines-lines//4)[index%3]
+                head="".join(filler_fmt.format(i=i) for i in range(before))
+                tail="".join(filler_fmt.format(i=i) for i in range(before,lines))
+                rows.append({"prompt":head+fact_fmt.format(code=code)+tail+question,
+                             "response":f"{code}.\n"})
+            encoded=tokenizer.encode(rows)
+            if any(len(row["ids"])>maximum for row in encoded):
+                high=lines-1
+            elif any(row["prompt_tokens"]<chunk for row in encoded):
+                low=lines+1
             else:
-                before=lines-(lines//4)
-            head="".join(filler_fmt.format(i=i) for i in range(before))
-            tail="".join(filler_fmt.format(i=i) for i in range(before,lines))
-            rows.append({"prompt":head+fact_fmt.format(code=code)+tail+question,
-                         "response":f"{code}.\n"})
-        encoded=encode_examples(worker,source,rows)
-        if any(len(row["ids"])>maximum for row in encoded):
-            high=lines-1
-        elif any(row["prompt_tokens"]<chunk for row in encoded):
-            low=lines+1
+                break
+            lines=(low+high)//2
         else:
-            break
-        lines=(low+high)//2
-    else:
-        raise ValueError(f"automatic calibration examples cannot fit chunk {chunk} "
-                         f"and token budget {maximum}; supply --train and --validation "
-                         "or adjust the calibration dimensions")
-
+            raise ValueError(f"automatic calibration examples cannot fit chunk {chunk} "
+                             f"and token budget {maximum}; supply --train and --validation "
+                             "or adjust the calibration dimensions")
     for split,batch in (("train",rows[:8]),("validation",rows[8:])):
-        with (directory/(split+".jsonl")).open("w",encoding="utf-8") as stream:
-            for row in batch:
-                stream.write(json.dumps(row)+"\n")
+        (directory/(split+".jsonl")).write_text("".join(json.dumps(row)+"\n" for row in batch),encoding="utf-8")
     return directory/"train.jsonl",directory/"validation.jsonl"
 
 
@@ -378,7 +369,8 @@ def main():
     start.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     start.add_argument("--device",choices=("cpu","cuda","gpu"),default="cpu")
     add_arguments(start)
-    start.add_argument("--threads",type=int,default=4)
+    start.add_argument("--threads",type=int,default=min(os.cpu_count() or 4,8),
+                       help="CPU threads (default: available cores, capped at 8)")
     start.add_argument("--max-tokens",type=int,default=128)
     args=parser.parse_args()
     try:

@@ -15,17 +15,16 @@ def main():
     cuda = engine / "cuda/lib"
     output = root / "build"
     output.mkdir(exist_ok=True)
-    subprocess.run([
-        "g++", "-std=c++17", "-O2", "-I", str(llama / "include"),
-        "-I", str(llama / "ggml/include"), "-I", str(llama / "vendor"),
-        str(root / "src/probe.cpp"), "-L", str(libraries),
-        f"-Wl,-rpath,{libraries}", f"-Wl,-rpath-link,{cuda}",
-        "-lllama", "-lggml", "-lggml-base", "-o", str(output / "shino-engine-photon"),
-    ], check=True)
-    subprocess.run([
-        "gcc", "-O2", "-fPIC", "-shared", str(root / "src/photon_mmap.c"),
-        "-ldl", "-o", str(output / "shino-photon-mmap.so"),
-    ], check=True)
+    for command in (
+        ["g++", "-std=c++17", "-O2", "-I", str(llama / "include"),
+         "-I", str(llama / "ggml/include"), "-I", str(llama / "vendor"),
+         str(root / "src/probe.cpp"), "-L", str(libraries),
+         f"-Wl,-rpath,{libraries}", f"-Wl,-rpath-link,{cuda}",
+         "-lllama", "-lggml", "-lggml-base", "-o", str(output / "shino-engine-photon")],
+        ["gcc", "-O2", "-fPIC", "-shared", str(root / "src/photon_mmap.c"),
+         "-ldl", "-o", str(output / "shino-photon-mmap.so")],
+    ):
+        subprocess.run(command, check=True)
 
 
 if __name__ == "__main__":

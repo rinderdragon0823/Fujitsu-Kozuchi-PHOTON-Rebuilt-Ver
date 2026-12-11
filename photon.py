@@ -3,21 +3,23 @@ import argparse
 import codecs
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 from uuid import uuid4
 import re
 import subprocess
 import sys
 from gguf import GGUFReader
-from jinja2.sandbox import ImmutableSandboxedEnvironment
-from jinja2 import TemplateError
 
 from bundle import resolve
 from converter import DEFAULT_WORKER
 from gpu import add_arguments, arguments as gpu_arguments, require_gpu
 
+_END_GEN=re.compile(r"\{%-?\s*(?:end)?generation\s*-?%\}")
+
 
 def chat_template(source):
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
     reader=GGUFReader(source)
     field=reader.get_field("tokenizer.chat_template")
     if field is None:
@@ -25,20 +27,18 @@ def chat_template(source):
     pattern=field.contents()
     if not isinstance(pattern,str):
         raise ValueError("the GGUF's default chat template must be a string")
-    environment=ImmutableSandboxedEnvironment()
     def raise_exception(message):
         raise ValueError(message)
+    environment=ImmutableSandboxedEnvironment()
     environment.globals.update(raise_exception=raise_exception,
                                strftime_now=lambda fmt:datetime.now().strftime(fmt))
-    pattern=re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}","",pattern)
-    template=environment.from_string(pattern)
+    template=environment.from_string(_END_GEN.sub("",pattern))
     extra={}
+    vocabulary=reader.get_field("tokenizer.ggml.tokens")
     for token in ("bos","eos"):
         field=reader.get_field(f"tokenizer.ggml.{token}_token_id")
-        if field is not None and f"{token}_token" in pattern:
-            vocabulary=reader.get_field("tokenizer.ggml.tokens")
-            if vocabulary is not None:
-                extra[f"{token}_token"]=vocabulary.contents(int(field.contents()))
+        if field is not None and f"{token}_token" in pattern and vocabulary is not None:
+            extra[f"{token}_token"]=vocabulary.contents(int(field.contents()))
     architecture=reader.get_field("general.architecture").contents()
     if architecture=="inkling2_loop":
         extra["reasoning_effort"]="none"
@@ -53,25 +53,24 @@ def chat_template(source):
 
 
 def render_request(render, history):
+    from jinja2 import TemplateError
     if render is None:
         return {"messages": history}
     text = render(history)
     request = {"prompt": text}
     if getattr(render, "preserve_inkling", False):
         return request
-    # Use the GGUF's actual rendering, not an architecture-name whitelist.
-    # Do not send a modified prompt, and fall back if the template changes it.
     last = next((i for i in range(len(history)-1, -1, -1)
                  if history[i]["role"] == "user"), None)
     if last is None:
         return request
-    content = history[last]["content"].strip()
-    if not content:
-        return request
     nonce = uuid4().hex
     start, end = f"PHOTON{nonce}START", f"PHOTON{nonce}END"
     body = history[last]["content"]
-    left, right = len(body)-len(body.lstrip()), len(body.rstrip())
+    if not body.strip():
+        return request
+    left = len(body)-len(body.lstrip())
+    right = len(body.rstrip())
     probe_history = list(history)
     probe_history[last] = {**history[last], "content":
         body[:left] + start + body[left:right] + end + body[right:]}
@@ -82,12 +81,14 @@ def render_request(render, history):
     if probe.count(start) != 1 or probe.count(end) != 1:
         return request
     before, marked = probe.split(start)
-    middle, after = marked.split(end) if end in marked else ("", "")
+    if end not in marked:
+        return request
+    middle, after = marked.split(end, 1)
     if not middle or before + middle + after != text:
         return request
-    request["rendered_user_bytes"] = [len(before.encode("utf-8")),
-                                      len((before + middle).encode("utf-8"))]
-    return request
+    return {"prompt": text,
+            "rendered_user_bytes": [len(before.encode("utf-8")),
+                                      len((before + middle).encode("utf-8"))]}
 
 
 def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options):
@@ -101,6 +102,10 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
             if not first or not json.loads(first).get("ready"):
                 raise RuntimeError("Shino Engine worker failed during startup")
             history=[]
+            decode=codecs.getincrementaldecoder("utf-8")("replace").decode
+            read_json=json.loads
+            write=proc.stdin.write
+            flush=proc.stdin.flush
             while True:
                 if prompt is None:
                     try:
@@ -118,28 +123,29 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                 document=render_request(render, history)
                 request={**document,"budget":max_tokens,"stream":True,
                          "temperature":0,"top_p":1,"seed":42}
-                proc.stdin.write(json.dumps(request,ensure_ascii=False)+"\n")
-                proc.stdin.flush()
-                decoder=codecs.getincrementaldecoder("utf-8")("replace")
+                write(json.dumps(request,ensure_ascii=False)+"\n")
+                flush()
                 print("Shino Engine> ",end="",flush=True)
                 for line in proc.stdout:
-                    result=json.loads(line)
+                    result=read_json(line)
                     if "piece" in result:
-                        piece=decoder.decode(bytes(result["piece"]))
-                        print(piece,end="",flush=True)
-                        proc.stdin.write("continue\n")
-                        proc.stdin.flush()
+                        print(decode(bytes(result["piece"])),end="",flush=True)
+                        write("continue\n")
+                        flush()
                     elif "error" in result:
                         raise RuntimeError(result["error"])
                     elif "tokens" in result:
-                        print(decoder.decode(b"",final=True))
+                        print(decode(b"",final=True))
                         history.append({"role":"assistant","content":result["text"]})
                         break
                 else:
                     raise RuntimeError("Shino Engine worker exited during generation")
                 if prompt is not None:break
         finally:
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -147,8 +153,7 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                    proc.kill();proc.wait()
 
 
 def chat_command(argv):
@@ -158,7 +163,8 @@ def chat_command(argv):
     parser.add_argument("--worker",type=Path,default=DEFAULT_WORKER)
     parser.add_argument("--device",choices=("cpu","cuda","gpu"),default="cpu")
     add_arguments(parser)
-    parser.add_argument("--threads",type=int,default=4)
+    parser.add_argument("--threads",type=int,default=min(os.cpu_count() or 4,8),
+                        help="CPU threads (default: available cores, capped at 8)")
     parser.add_argument("--max-tokens",type=int,default=256)
     parser.add_argument("--context",type=int,default=65536)
     parser.add_argument("--prompt")
@@ -180,17 +186,23 @@ def devices_command(argv):
     return subprocess.run([str(args.worker.resolve()),"devices"],check=False).returncode
 
 
+def _errors():
+    # Evaluated only when an exception is in flight, so the success path
+    # never pays the jinja2 import. devices_command cannot raise the chat-only
+    # members, making the wider tuple behavior-identical there.
+    import jinja2
+    return (OSError,ValueError,TypeError,KeyError,RuntimeError,EOFError,
+            jinja2.TemplateError,KeyboardInterrupt)
+
+
 def main():
-    if sys.argv[1:2]==["devices"]:
+    # devices_command only parses --worker and runs the worker, so the wider
+    # chat error tuple cannot trigger there; one dispatch covers both.
+    if sys.argv[1:2]==["devices"] or sys.argv[1:2]==["chat"]:
+        command=devices_command if sys.argv[1:2]==["devices"] else chat_command
         try:
-            return devices_command(sys.argv[2:])
-        except (OSError,ValueError,TypeError,RuntimeError,KeyboardInterrupt) as error:
-            print(f"shino-engine: {error}",file=sys.stderr)
-            return 1
-    if sys.argv[1:2]==["chat"]:
-        try:
-            return chat_command(sys.argv[2:])
-        except (OSError,ValueError,TypeError,KeyError,RuntimeError,EOFError,TemplateError,KeyboardInterrupt) as error:
+            return command(sys.argv[2:])
+        except _errors() as error:
             print(f"shino-engine: {error}",file=sys.stderr)
             return 1
     parser=argparse.ArgumentParser(description=__doc__,

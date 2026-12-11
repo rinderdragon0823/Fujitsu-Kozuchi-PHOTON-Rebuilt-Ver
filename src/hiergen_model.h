@@ -102,35 +102,48 @@ public:
         require(count > 0 && count <= chunk, "invalid learned PHOTON input chunk");
         const int pad = chunk - count;
         const int group_size = chunk / groups;
-        std::vector<float> pooled(groups * width, 0.0f);
-        std::vector<std::vector<float>> rows;
-        std::vector<float> logits;
-        rows.reserve(count);
-        logits.reserve(count);
+        // Scratch buffers reused across chunks: flat/logits are fully
+        // overwritten each call; pooled must still be zeroed (partial chunks
+        // leave leading groups untouched). Single-threaded use only.
+        float * flat = reserve_scratch(scratch_flat_, static_cast<size_t>(count) * width);
+        float * logits = reserve_scratch(scratch_logits_, count);
+        float * pooled = reserve_scratch(scratch_pooled_, static_cast<size_t>(groups) * width);
+        std::fill(pooled, pooled + static_cast<size_t>(groups) * width, 0.0f);
+        const float salience_denom = scale * std::sqrt(static_cast<float>(width));
         for (int i = 0; i < count; ++i) {
             // block_predictions() trains the chunker on Inkling2LoopNormedEmbedding outputs.
-            rows.push_back(weights.normalized_embedding(tokens[i]));
-            const auto & row = rows.back();
-            float * group = pooled.data() + ((pad + i) / group_size) * width;
+            // Binds the returned prvalue by const reference: lifetime-extended,
+            // no copy, read-only use below.
+            const auto & row = weights.normalized_embedding(tokens[i]);
+            float * group = pooled + ((pad + i) / group_size) * width;
+            float score = 0.0f;
+            if (!salience.empty()) {
+                score = std::inner_product(salience.begin(), salience.end(), row.begin(), 0.0f) / salience_denom;
+            }
             for (int j = 0; j < width; ++j) {
                 group[j] += row[j] / group_size;
+                flat[static_cast<size_t>(i) * width + j] = row[j];
             }
-            const float score = salience.empty() ? 0.0f :
-                std::inner_product(salience.begin(), salience.end(), row.begin(), 0.0f) /
-                    (scale * std::sqrt(static_cast<float>(width)));
-            logits.push_back(std::log(std::max(chunk_weights[pad + i], 1.0e-20f)) + score);
+            logits[i] = std::log(std::max(chunk_weights[pad + i], 1.0e-20f)) + score;
         }
-        const float maximum = *std::max_element(logits.begin(), logits.end());
+        float maximum = logits[0];
+        for (int i = 1; i < count; ++i) {
+            maximum = std::max(maximum, logits[i]);
+        }
         std::vector<float> mean(width, 0.0f);
         float sum = 0.0f;
         for (int i = 0; i < count; ++i) {
             const float weight = std::exp(logits[i] - maximum);
             sum += weight;
+            const float * row = flat + static_cast<size_t>(i) * width;
             for (int j = 0; j < width; ++j) {
-                mean[j] += rows[i][j] * weight;
+                mean[j] += row[j] * weight;
             }
         }
-        const auto delta = multiply(chunk_up, multiply(chunk_down, pooled));
+        float * down_proj = reserve_scratch(scratch_mid_, static_cast<size_t>(rank));
+        multiply_into(chunk_down, pooled, static_cast<size_t>(groups) * width, down_proj);
+        float * delta = reserve_scratch(scratch_out_, width);
+        multiply_into(chunk_up, down_proj, rank, delta);
         for (int i = 0; i < width; ++i) {
             mean[i] = mean[i] / sum + delta[i];
         }
@@ -139,7 +152,10 @@ public:
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
         parent = normalize(std::move(parent), 1.0f);
-        const auto expanded = multiply(converter_up, multiply(converter_down, parent));
+        float * down = reserve_scratch(scratch_mid_, static_cast<size_t>(rank));
+        multiply_into(converter_down, parent.data(), width, down);
+        float * expanded = reserve_scratch(scratch_out_, static_cast<size_t>(prefix) * width);
+        multiply_into(converter_up, down, rank, expanded);
         std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
         for (int i = 0; i < prefix; ++i) {
             for (int j = 0; j < width; ++j) {
@@ -171,19 +187,22 @@ public:
                 "invalid MTP input state width");
         const float hidden_rms = std::max(rms(hidden), 1.0e-6f);
         const float emb_rms = std::max(rms(token_emb), 1.0e-6f);
-        std::vector<float> input(static_cast<size_t>(2) * width);
+        // Fully overwritten below; scratch_out_ is free here (no live value
+        // crosses into predict_mtp) and prefix >= 2 always fits 2*width.
+        float * input = reserve_scratch(scratch_out_, static_cast<size_t>(2) * width);
         for (int i = 0; i < width; ++i) {
             input[i] = hidden[i] / hidden_rms;
             input[width + i] = token_emb[i] / emb_rms;
         }
-        auto latent = multiply(mtp_down, input);
-        for (float & value : latent) {
-            value = silu(value);
+        float * latent = reserve_scratch(scratch_mid_, static_cast<size_t>(mtp_rank));
+        multiply_into(mtp_down, input, static_cast<size_t>(2) * width, latent);
+        for (int i = 0; i < mtp_rank; ++i) {
+            latent[i] = silu(latent[i]);
         }
         std::vector<float> states(static_cast<size_t>(steps) * width);
         for (int row = 0; row < steps * width; ++row) {
             states[row] = hidden_rms * std::inner_product(
-                latent.begin(), latent.end(),
+                latent, latent + mtp_rank,
                 mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
         }
         return states;
@@ -204,12 +223,16 @@ private:
                          : (x * std::exp(x)) / (1.0f + std::exp(x));
     }
 
-    static std::vector<float> multiply(const std::vector<float> & matrix, const std::vector<float> & input) {
-        std::vector<float> output(matrix.size() / input.size());
-        for (size_t i = 0; i < output.size(); ++i) {
-            output[i] = std::inner_product(input.begin(), input.end(), matrix.begin() + i * input.size(), 0.0f);
+    static void multiply_into(const std::vector<float> & matrix, const float * input, size_t n,
+                              float * output) {
+        const size_t rows = matrix.size() / n;
+        const float * m = matrix.data();
+        for (size_t i = 0; i < rows; ++i) {
+            const float * row = m + i * n;
+            float acc = 0.0f;
+            for (size_t j = 0; j < n; ++j) acc += input[j] * row[j];
+            output[i] = acc;
         }
-        return output;
     }
 
     static std::vector<float> normalize(std::vector<float> row, float scale) {
@@ -221,12 +244,22 @@ private:
     }
 
     static constexpr int groups = 4;
+
+    // Grows a scratch buffer to at least n floats and returns writable
+    // storage. Content is uninitialized: callers fully overwrite it.
+    static float * reserve_scratch(std::vector<float> & buffer, size_t n) {
+        if (buffer.size() < n) buffer.resize(n);
+        return buffer.data();
+    }
+
     int width;
     int rank = 0;
     float scale = 0.0f;
     std::vector<float> chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
+    mutable std::vector<float> scratch_flat_, scratch_logits_;
+    mutable std::vector<float> scratch_mid_, scratch_out_, scratch_pooled_;
 };
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep
@@ -347,26 +380,49 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
         std::string role;
     };
     std::vector<Turn> turns;
-    const auto collect_newline_turns = [&](std::string_view start_text, std::string_view end_text) {
+    // "<start>role\n" headers (ChatML, Gemma) and the two-token Llama-3
+    // "<start>role<mid>" header share one forward scan. A non-empty mid
+    // selects the Llama-3 header style.
+    const auto collect_turns = [&](std::string_view start_text, std::string_view end_text,
+                                   std::string_view mid_text) {
         const auto start_tok = boundary(start_text);
         if (start_tok == LLAMA_TOKEN_NULL) return false;
         const auto end_tok = boundary(end_text);
+        const auto mid_tok = mid_text.empty() ? LLAMA_TOKEN_NULL : boundary(mid_text);
+        if (!mid_text.empty() && mid_tok == LLAMA_TOKEN_NULL) return false;
+        const size_t before = turns.size();
         for (int i = 0; i < length; ++i) {
             if (prompt[i] != start_tok) continue;
-            std::string header;
             std::string role;
-            for (int j = i + 1; j < length && header.size() < 24; ++j) {
-                if (llama_vocab_is_control(vocab, prompt[j])) break;
-                header += piece(prompt[j]);
-                const auto nl = header.find('\n');
-                if (nl != std::string::npos) {
-                    role = std::string(trim_role(std::string_view(header.data(), nl)));
-                    break;
+            int body = i + 1;
+            if (mid_text.empty()) {
+                std::string header;
+                for (int j = i + 1; j < length && header.size() < 24; ++j) {
+                    if (llama_vocab_is_control(vocab, prompt[j])) break;
+                    header += piece(prompt[j]);
+                    const auto nl = header.find('\n');
+                    if (nl != std::string::npos) {
+                        role = std::string(trim_role(std::string_view(header.data(), nl)));
+                        break;
+                    }
                 }
+                if (role.empty()) continue;
+            } else {
+                int header_end = -1;
+                for (int j = i + 1; j < std::min(length, i + 16); ++j) {
+                    if (prompt[j] == mid_tok) {
+                        header_end = j;
+                        break;
+                    }
+                    if (llama_vocab_is_control(vocab, prompt[j])) break;
+                    role += piece(prompt[j]);
+                }
+                if (header_end < 0) continue;
+                role = std::string(trim_role(role));
+                body = header_end + 1;
             }
-            if (role.empty()) continue;
             int stop = length;
-            for (int k = i + 1; k < length; ++k) {
+            for (int k = body; k < length; ++k) {
                 if (end_tok != LLAMA_TOKEN_NULL && prompt[k] == end_tok) {
                     stop = k + 1;
                     break;
@@ -378,45 +434,23 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
             }
             turns.push_back({i, stop, std::move(role)});
         }
-        return !turns.empty();
-    };
-    const auto collect_llama3_turns = [&]() {
-        const auto start_tok = boundary("<|start_header_id|>");
-        const auto end_hdr = boundary("<|end_header_id|>");
-        if (start_tok == LLAMA_TOKEN_NULL || end_hdr == LLAMA_TOKEN_NULL) return false;
-        const auto eot = boundary("<|eot_id|>");
-        for (int i = 0; i < length; ++i) {
-            if (prompt[i] != start_tok) continue;
-            std::string role;
-            int header_end = -1;
-            for (int j = i + 1; j < std::min(length, i + 16); ++j) {
-                if (prompt[j] == end_hdr) {
-                    header_end = j;
-                    break;
-                }
-                if (llama_vocab_is_control(vocab, prompt[j])) break;
-                role += piece(prompt[j]);
-            }
-            if (header_end < 0) continue;
-            int stop = length;
-            for (int k = header_end + 1; k < length; ++k) {
-                if (eot != LLAMA_TOKEN_NULL && prompt[k] == eot) {
-                    stop = k + 1;
-                    break;
-                }
-                if (prompt[k] == start_tok) {
-                    stop = k;
-                    break;
-                }
-            }
-            turns.push_back({i, stop, std::string(trim_role(role))});
-        }
-        return !turns.empty();
+        return turns.size() > before;
     };
 
-    if (!collect_newline_turns("<|im_start|>", "<|im_end|>") &&
-        !collect_llama3_turns() &&
-        !collect_newline_turns("<start_of_turn>", "<end_of_turn>")) {
+    struct TurnTemplate { const char *start, *end, *mid; };
+    static constexpr TurnTemplate turn_templates[] = {
+        {"<|im_start|>", "<|im_end|>", ""},
+        {"<|start_header_id|>", "<|eot_id|>", "<|end_header_id|>"},
+        {"<start_of_turn>", "<end_of_turn>", ""},
+    };
+    bool have_turns = false;
+    for (const auto & tmpl : turn_templates) {
+        if (collect_turns(tmpl.start, tmpl.end, tmpl.mid)) {
+            have_turns = true;
+            break;
+        }
+    }
+    if (!have_turns) {
         return result;
     }
     int user_idx = -1;
@@ -467,50 +501,131 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
     return result;
 }
 
-static std::vector<double> softmax_top_p(const std::vector<float> & logits, float temperature, float top_p) {
-    require(!logits.empty() && temperature > 0.0f && top_p > 0.0f && top_p <= 1.0f,
+static void scale_probs(std::vector<double> & probs, double sum) {
+    const double inv = 1.0 / sum;
+    for (double & p : probs) {
+        p *= inv;
+    }
+}
+
+static void softmax_top_p_into(const float * logits, int n, float temperature, float top_p,
+                               std::vector<double> & probs, std::vector<size_t> & order) {
+    require(n > 0 && temperature > 0.0f && top_p > 0.0f && top_p <= 1.0f,
             "invalid stochastic sampling distribution parameters");
-    const float peak = *std::max_element(logits.begin(), logits.end());
+    // The order buffer doubles as the index workspace below; filling it here
+    // removes a separate pass over the vocabulary.
+    order.resize(static_cast<size_t>(n));
+    // Manual peak scan (identical to max_element: first maximum wins) that
+    // also counts peak occurrences for the fast path below.
+    float peak = logits[0];
+    int peak_at = 0, peak_count = 1;
+    order[0] = 0;
+    for (int i = 1; i < n; ++i) {
+        order[static_cast<size_t>(i)] = static_cast<size_t>(i);
+        if (logits[i] > peak) {
+            peak = logits[i];
+            peak_at = i;
+            peak_count = 1;
+        } else if (logits[i] == peak) {
+            ++peak_count;
+        }
+    }
     require(std::isfinite(peak), "model returned a non-finite logit");
     const double inv_temp = 1.0 / static_cast<double>(temperature);
-    std::vector<double> probs(logits.size(), 0.0);
+    // Single pass: zero-fill and exponentials together instead of assign+loop.
+    probs.resize(static_cast<size_t>(n));
     double sum = 0.0;
-    for (size_t i = 0; i < logits.size(); ++i) {
+    for (int i = 0; i < n; ++i) {
         if (std::isfinite(logits[i])) {
             const double weight = std::exp((static_cast<double>(logits[i]) - peak) * inv_temp);
             probs[i] = weight;
             sum += weight;
+        } else {
+            probs[i] = 0.0;
         }
     }
     require(std::isfinite(sum) && sum > 0.0, "invalid softmax normalizer");
-    const double inv_sum = 1.0 / sum;
-    for (double & p : probs) {
-        p *= inv_sum;
+    scale_probs(probs, sum);
+    if (top_p >= 1.0f) {
+        return;
     }
-    if (top_p < 1.0f) {
-        std::vector<size_t> order(probs.size());
-        std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return probs[a] > probs[b];
-        });
+    if (peak_count == 1 && probs[peak_at] >= static_cast<double>(top_p)) {
+        // The unique peak already covers top_p: any descending order puts it
+        // first and stops the cutoff at 1, so skip the sort entirely.
+        std::fill(probs.begin(), probs.begin() + peak_at, 0.0);
+        std::fill(probs.begin() + peak_at + 1, probs.end(), 0.0);
+        const double inv_kept = 1.0 / probs[peak_at];
+        probs[peak_at] *= inv_kept;
+        return;
+    }
+    {
+        const auto rank_desc = [&](size_t a, size_t b) { return probs[a] > probs[b]; };
+        const auto finish = [&](size_t cutoff, double kept_sum) {
+            for (size_t i = cutoff; i < order.size(); ++i) {
+                probs[order[i]] = 0.0;
+            }
+            const double inv_kept = 1.0 / kept_sum;
+            for (size_t i = 0; i < cutoff; ++i) {
+                probs[order[i]] *= inv_kept;
+            }
+        };
+        const auto full_cutoff = [&]() {
+            std::sort(order.begin(), order.end(), rank_desc);
+            double full_sum = 0.0;
+            size_t full_at = 0;
+            for (; full_at < order.size(); ++full_at) {
+                full_sum += probs[order[full_at]];
+                if (full_sum >= static_cast<double>(top_p)) {
+                    ++full_at;
+                    break;
+                }
+            }
+            finish(full_at, full_sum);
+        };
+        // Fast path: the kept set is usually tiny (single-digit median), so a
+        // small partial selection replaces the full 150k+ sort. The sorted
+        // value sequence is unique, so the result is bit-identical whenever
+        // the kept set is unambiguous; a boundary tie falls back to the exact
+        // full sort instead. Probe count is fixed: narrower-first cascades do
+        // not help because selection cost is dominated by the O(n) scan, not
+        // the heap depth (measured: cascading 8->256 ran ~2% slower).
+        static constexpr size_t probe = 256;
+        if (order.size() <= probe) {
+            full_cutoff();
+            return;
+        }
+        // Hopeless rows (flat distributions, typically untrained draft heads)
+        // provably cannot cover top_p within the probe: even the top `probe`
+        // values sum to at most probe * peak < top_p. Skipping the doomed
+        // partial selection is output-identical (the fallback below is the
+        // exact legacy path either way).
+        if (static_cast<double>(probe) * probs[static_cast<size_t>(peak_at)] <
+            static_cast<double>(top_p)) {
+            full_cutoff();
+            return;
+        }
+        std::partial_sort(order.begin(), order.begin() + probe, order.end(), rank_desc);
         double kept_sum = 0.0;
         size_t cutoff = 0;
-        for (; cutoff < order.size(); ++cutoff) {
+        for (; cutoff < probe; ++cutoff) {
             kept_sum += probs[order[cutoff]];
             if (kept_sum >= static_cast<double>(top_p)) {
                 ++cutoff;
                 break;
             }
         }
-        for (size_t i = cutoff; i < order.size(); ++i) {
-            probs[order[i]] = 0.0;
+        if (cutoff == probe) {
+            full_cutoff();
+            return;
         }
-        const double inv_kept = 1.0 / kept_sum;
-        for (size_t i = 0; i < cutoff; ++i) {
-            probs[order[i]] *= inv_kept;
+        // order[cutoff] lies inside the sorted prefix, so it is the true next
+        // value; a strict gap means no tie straddles the boundary.
+        if (!(probs[order[cutoff - 1]] > probs[order[cutoff]])) {
+            full_cutoff();
+            return;
         }
+        finish(cutoff, kept_sum);
     }
-    return probs;
 }
 
 static llama_token sample_categorical(const std::vector<double> & probs, std::mt19937_64 & rng) {
@@ -531,24 +646,62 @@ static llama_token sample_categorical(const std::vector<double> & probs, std::mt
 
 static llama_token sample_residual(const std::vector<double> & target,
                                    const std::vector<double> & draft,
-                                   std::mt19937_64 & rng) {
-    std::vector<double> residual(target.size(), 0.0);
+                                   std::mt19937_64 & rng,
+                                   std::vector<double> & scratch) {
+    // Single pass: zero-fill and differences together instead of assign+loop.
+    scratch.resize(target.size());
+    std::vector<double> & residual = scratch;
     double sum = 0.0;
     for (size_t i = 0; i < target.size(); ++i) {
         const double diff = target[i] - draft[i];
         if (diff > 0.0) {
             residual[i] = diff;
             sum += diff;
+        } else {
+            residual[i] = 0.0;
         }
     }
     if (!(sum > 0.0)) {
         return sample_categorical(target, rng);
     }
-    const double inv_sum = 1.0 / sum;
-    for (double & p : residual) {
-        p *= inv_sum;
-    }
+    scale_probs(residual, sum);
     return sample_categorical(residual, rng);
+}
+
+// Runs body(j) for j in [0, count) spread over a few threads. Rows read shared
+// inputs and write disjoint outputs, so the result does not depend on thread
+// scheduling; every RNG draw stays in the sequential phase that follows, which
+// keeps the sampling stream bit-identical to the sequential version. Worker
+// errors are rethrown on the calling thread after joining.
+template <typename Body>
+static void parallel_rows(int count, Body && body) {
+    static constexpr int workers = 4;
+    if (count <= 1) {
+        if (count == 1) body(0);
+        return;
+    }
+    const int parts = std::min(count, workers);
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(parts - 1));
+    std::vector<std::exception_ptr> failures(static_cast<size_t>(parts));
+    for (int w = 1; w < parts; ++w) {
+        threads.emplace_back([&, w] {
+            try {
+                for (int j = w; j < count; j += parts) body(j);
+            } catch (...) {
+                failures[static_cast<size_t>(w)] = std::current_exception();
+            }
+        });
+    }
+    try {
+        for (int j = 0; j < count; j += parts) body(j);
+    } catch (...) {
+        failures[0] = std::current_exception();
+    }
+    for (auto & thread : threads) thread.join();
+    for (const auto & failure : failures) {
+        if (failure) std::rethrow_exception(failure);
+    }
 }
 
 static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama_model * model,
@@ -594,7 +747,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
     int archived = archive;
     int copied = 0;
-    const auto apply_parent = [&](bool rollover) {
+    const auto apply_parent = [&]() {
         local.reset();
         if (!tools.empty()) {
             local.append(tools.data(), tools.size());
@@ -625,7 +778,6 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         if (archived > inst_copy_start) {
             local.append(prompt.data() + inst_copy_start, archived - inst_copy_start);
         }
-        (void)rollover;
         copied = std::max(copied, static_cast<int>(recovered.size()));
     };
 
@@ -641,7 +793,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         }
     }
     if (complete > 0) {
-        apply_parent(false);
+        apply_parent();
     }
     // The first chunk has no preceding context. It starts directly from the
     // original token embeddings. Later chunks receive only P(prefix) and
@@ -652,6 +804,19 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     }
     local.synchronize();
     const auto prefilled = Clock::now();
+    const auto maybe_rollover = [&]() -> bool {
+        const bool first_transition = coarse.position == 0;
+        if (static_cast<int>(current.size()) != chunk + (first_transition ? 0 : rolling_tail)) return false;
+        const int consumed = first_transition ? chunk - transition_tail : chunk;
+        coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+        current.erase(current.begin(), current.begin() + consumed);
+        archived = std::min(length, archived + consumed);
+        apply_parent();
+        if (!current.empty()) {
+            local.append(current.data(), static_cast<int>(current.size()));
+        }
+        return true;
+    };
     std::vector<llama_token> tokens;
     bool in_text = true;
     bool stopped = false;
@@ -689,18 +854,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 break;
             }
             current.push_back(token);
-            const bool first_transition = coarse.position == 0;
-            const int threshold = chunk + (first_transition ? 0 : rolling_tail);
-            if (static_cast<int>(current.size()) == threshold) {
-                const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
-                current.erase(current.begin(), current.begin() + consumed);
-                archived = std::min(length, archived + consumed);
-                apply_parent(true);
-                if (!current.empty()) {
-                    local.append(current.data(), static_cast<int>(current.size()));
-                }
-            } else {
+            if (!maybe_rollover()) {
                 local.step(token);
             }
             local_peak = std::max(local_peak, static_cast<int>(local.position));
@@ -709,23 +863,32 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const int vocabulary = llama_vocab_n_tokens(vocab);
         const bool stochastic = sampling.temperature > 0.0f;
         std::mt19937_64 rng(sampling.seed);
-        bool has_rolled_over = false;
+        // Reused across MTP rounds: target softmax output for one row,
+        // residual scratch for the stochastic accept path, and owned
+        // draft distributions (kept across each round's draft/verify loops).
+        std::vector<double> prob_scratch, residual_scratch;
+        std::vector<size_t> order_scratch;
+        std::vector<std::vector<double>> draft_probs;
+        // Owned target distributions, one per verify row: lets the accept
+        // phase softmax rows in parallel while the tests stay sequential.
+        std::vector<std::vector<double>> target_probs;
+        // Backend row pointers for the current verify batch: hoisted once per
+        // round so no backend call happens inside the parallel section.
+        std::vector<const float *> target_rows;
+        // Filler verify batch (pending token repeated): reused across rounds,
+        // resized only when k grows.
+        std::vector<llama_token> filler_tokens;
         const auto sample_next = [&]() -> llama_token {
             if (response.active()) {
                 return response.sample(local, sampler, vocabulary);
             }
             if (stochastic) {
-                const auto p = softmax_top_p(local.logits(vocabulary), sampling.temperature, sampling.top_p);
-                return sample_categorical(p, rng);
+                softmax_top_p_into(local.logits(vocabulary).data(), vocabulary,
+                                   sampling.temperature, sampling.top_p, prob_scratch, order_scratch);
+                return sample_categorical(prob_scratch, rng);
             }
             return local.sample(nullptr, vocabulary, {});
         };
-        const auto greedy_argmax = [](const std::vector<float> & row) -> llama_token {
-            const auto best = std::max_element(row.begin(), row.end());
-            require(std::isfinite(*best), "model returned a non-finite logit");
-            return static_cast<llama_token>(best - row.begin());
-        };
-
         llama_token token = sample_next();
         std::vector<float> pending_hidden = local.hidden();
         sampled_first = sampled_last = Clock::now();
@@ -735,18 +898,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         }
         while (!stopped && static_cast<int>(tokens.size()) < budget) {
             current.push_back(token);
-            const bool first_transition = coarse.position == 0;
-            const int threshold = chunk + (first_transition ? 0 : rolling_tail);
-            if (static_cast<int>(current.size()) == threshold) {
-                const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
-                current.erase(current.begin(), current.begin() + consumed);
-                archived = std::min(length, archived + consumed);
-                has_rolled_over = true;
-                apply_parent(true);
-                if (!current.empty()) {
-                    local.append(current.data(), static_cast<int>(current.size()));
-                }
+            if (maybe_rollover()) {
                 local_peak = std::max(local_peak, static_cast<int>(local.position));
                 token = sample_next();
                 pending_hidden = local.hidden();
@@ -758,6 +910,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 continue;
             }
             const int remaining_budget = budget - static_cast<int>(tokens.size());
+            const int threshold = chunk + (coarse.position == 0 ? 0 : rolling_tail);
             const int room_before_rollover = threshold - 1 - static_cast<int>(current.size());
             const int room_in_bound = bound - static_cast<int>(local.position) - 1;
             const int k = response.active()
@@ -776,28 +929,140 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 continue;
             }
 
+            // Greedy filler fast path: row 0 of any same-shaped verify batch
+            // is bit-identical by causality (same context, token and
+            // positions, same kernels), so a filler batch of the pending token
+            // repeated decides the round without the CPU draft projection
+            // behind it. A filler match (the model repeating the pending
+            // token) is the only case whose later rows could differ, so it
+            // falls back to a true draft round below; all-reject rounds emit
+            // exactly the true chain's next token. Greedy decoding uses no
+            // RNG, so output is identical by construction. NOTE: the filler
+            // batch must keep the same (k+1)-row shape; a single-row batch
+            // runs different kernels whose low-order rounding flips argmax
+            // on near ties (measured: early stop at 139 vs 256 tokens).
+            if (!stochastic && !response.active()) {
+                const llama_pos filler_base = local.position;
+                filler_tokens.assign(static_cast<size_t>(k) + 1, token);
+                const auto filler_argmax =
+                    local.verify_argmax(filler_tokens.data(), k + 1, vocabulary);
+                local_peak = std::max(local_peak, static_cast<int>(local.position));
+                ++mtp_verify_batches;
+                mtp_drafted += k;
+                if (filler_argmax[0] != token) {
+                    const llama_token verified_tok = filler_argmax[0];
+                    sampled_last = Clock::now();
+                    tokens.push_back(verified_tok);
+                    if (boundary.ends(vocab, verified_tok, in_text) || (observe && !observe(tokens))) {
+                        stopped = true;
+                        break;
+                    }
+                    pending_hidden = local.hidden(0);
+                    const llama_pos keep_pos = filler_base + 1;
+                    if (!local.truncate(keep_pos)) {
+                        if (coarse.position > 0) {
+                            apply_parent();
+                        } else {
+                            local.reset();
+                        }
+                        if (!current.empty()) {
+                            local.append(current.data(), static_cast<int>(current.size()));
+                        }
+                    }
+                    token = verified_tok;
+                    continue;
+                }
+                if (!local.truncate(filler_base)) {
+                    if (coarse.position > 0) {
+                        apply_parent();
+                    } else {
+                        local.reset();
+                    }
+                    if (!current.empty()) {
+                        local.append(current.data(), static_cast<int>(current.size()));
+                    }
+                }
+                // Fall through to the true draft round below.
+            }
+
             const auto draft_hiddens = hierarchy.predict_mtp(
                 pending_hidden, weights.normalized_embedding(token), k);
-            const auto draft_logits = weights.project_logits(draft_hiddens, k, vocabulary, threads);
+            // Draft rows are consumed once: greedy needs only argmax per row,
+            // stochastic keeps owned distributions for the accept test.
+            const float * draft_flat = weights.run_projection(draft_hiddens, k, vocabulary, threads);
             std::vector<llama_token> verify_tokens;
             verify_tokens.reserve(static_cast<size_t>(k) + 1);
             verify_tokens.push_back(token);
-            std::vector<std::vector<double>> draft_probs;
-            if (stochastic) {
-                draft_probs.reserve(k);
+            if (stochastic && draft_probs.size() < static_cast<size_t>(k)) {
+                draft_probs.resize(k);
             }
-            for (int j = 0; j < k; ++j) {
-                if (stochastic) {
-                    auto q = softmax_top_p(draft_logits[j], sampling.temperature, sampling.top_p);
-                    verify_tokens.push_back(sample_categorical(q, rng));
-                    draft_probs.push_back(std::move(q));
+            if (stochastic) {
+                // Rows are independent: softmax them in parallel, then draw in
+                // row order so the RNG stream matches the sequential version.
+                // Without a sort cutoff (top_p >= 1) the body is purely
+                // memory-bound, so threading only adds spawn overhead.
+                if (sampling.top_p >= 1.0f) {
+                    for (int j = 0; j < k; ++j) {
+                        softmax_top_p_into(draft_flat + static_cast<size_t>(j) * vocabulary, vocabulary,
+                                           sampling.temperature, sampling.top_p,
+                                           draft_probs[static_cast<size_t>(j)], order_scratch);
+                    }
                 } else {
-                    verify_tokens.push_back(greedy_argmax(draft_logits[j]));
+                    parallel_rows(k, [&](int j) {
+                        thread_local std::vector<size_t> local_order;
+                        softmax_top_p_into(draft_flat + static_cast<size_t>(j) * vocabulary, vocabulary,
+                                           sampling.temperature, sampling.top_p,
+                                           draft_probs[static_cast<size_t>(j)], local_order);
+                    });
+                }
+                for (int j = 0; j < k; ++j) {
+                    verify_tokens.push_back(sample_categorical(draft_probs[static_cast<size_t>(j)], rng));
+                }
+            } else {
+                for (int j = 0; j < k; ++j) {
+                    const float * row = draft_flat + static_cast<size_t>(j) * vocabulary;
+                    const auto best = std::max_element(row, row + vocabulary);
+                    require(std::isfinite(*best), "model returned a non-finite logit");
+                    verify_tokens.push_back(static_cast<llama_token>(best - row));
                 }
             }
 
             const llama_pos pos_before = local.position;
-            const auto target_logits = local.verify_batch(verify_tokens.data(), k + 1, vocabulary);
+            // Greedy verification needs only argmax per row; stochastic reads
+            // the backend rows directly with no copy: pointers are consumed in
+            // the softmax phase below, before any further evaluation.
+            const auto target_argmax = stochastic ? std::vector<llama_token>()
+                : local.verify_argmax(verify_tokens.data(), k + 1, vocabulary);
+            if (stochastic) {
+                local.append_draft(verify_tokens.data(), k + 1);
+                if (target_rows.size() < static_cast<size_t>(k) + 1) {
+                    target_rows.resize(static_cast<size_t>(k) + 1);
+                }
+                for (int j = 0; j < k + 1; ++j) {
+                    target_rows[static_cast<size_t>(j)] = local.verify_row(j);
+                }
+            }
+            if (stochastic && target_probs.size() < static_cast<size_t>(k) + 1) {
+                target_probs.resize(static_cast<size_t>(k) + 1);
+            }
+            if (stochastic) {
+                // Includes the extra row: same wave count under parallelism.
+                // Sequential when no cutoff can trigger (see above).
+                if (sampling.top_p >= 1.0f) {
+                    for (int j = 0; j < k + 1; ++j) {
+                        softmax_top_p_into(target_rows[static_cast<size_t>(j)], vocabulary,
+                                           sampling.temperature, sampling.top_p,
+                                           target_probs[static_cast<size_t>(j)], order_scratch);
+                    }
+                } else {
+                    parallel_rows(k + 1, [&](int j) {
+                        thread_local std::vector<size_t> local_order;
+                        softmax_top_p_into(target_rows[static_cast<size_t>(j)], vocabulary,
+                                           sampling.temperature, sampling.top_p,
+                                           target_probs[static_cast<size_t>(j)], local_order);
+                    });
+                }
+            }
             local_peak = std::max(local_peak, static_cast<int>(local.position));
             ++mtp_verify_batches;
             mtp_drafted += k;
@@ -811,18 +1076,18 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 llama_token verified_tok = LLAMA_TOKEN_NULL;
                 bool match = false;
                 if (stochastic) {
-                    const auto p = softmax_top_p(target_logits[j], sampling.temperature, sampling.top_p);
+                    const std::vector<double> & p = target_probs[static_cast<size_t>(j)];
                     const auto & q = draft_probs[j];
                     const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
                     if (q[draft_tok] > 0.0 && u * q[draft_tok] <= p[draft_tok]) {
                         verified_tok = draft_tok;
                         match = true;
                     } else {
-                        verified_tok = sample_residual(p, q, rng);
+                        verified_tok = sample_residual(p, q, rng, residual_scratch);
                         match = false;
                     }
                 } else {
-                    verified_tok = greedy_argmax(target_logits[j]);
+                    verified_tok = target_argmax[j];
                     match = (verified_tok == draft_tok);
                 }
                 sampled_last = Clock::now();
@@ -852,7 +1117,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 const llama_pos keep_pos = pos_before + accepted + 1;
                 if (!local.truncate(keep_pos)) {
                     if (coarse.position > 0) {
-                        apply_parent(has_rolled_over);
+                        apply_parent();
                     } else {
                         local.reset();
                     }
@@ -863,10 +1128,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 token = next_token;
             } else {
                 if (stochastic) {
-                    const auto p = softmax_top_p(target_logits[k], sampling.temperature, sampling.top_p);
-                    next_token = sample_categorical(p, rng);
+                    next_token = sample_categorical(target_probs[static_cast<size_t>(k)], rng);
                 } else {
-                    next_token = greedy_argmax(target_logits[k]);
+                    next_token = target_argmax[k];
                 }
                 sampled_last = Clock::now();
                 tokens.push_back(next_token);

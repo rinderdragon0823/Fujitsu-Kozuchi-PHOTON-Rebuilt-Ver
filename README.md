@@ -73,6 +73,7 @@ With `--device cuda`, Shino Engine uses every CUDA GPU that the native backend c
 - `--split-mode layer|none` selects the multi-GPU strategy. `layer` is the safe default; `none` keeps the whole model on one GPU.
 - `--main-gpu N` selects the GPU used by `--split-mode none`.
 - `--tensor-split W0,W1` overrides the automatic weighting (advanced). Values follow llama.cpp's logical layer count, which loop models expand, so the automatic split is usually better.
+- Without NCCL, splitting a model that fits on one GPU across several can be slower than using that GPU alone (measured about 8% on a two-GPU Windows box without NCCL; restrict with `CUDA_VISIBLE_DEVICES`). Device placement can change low-order numeric results, so outputs may differ slightly between one-GPU and multi-GPU runs.
 
 ## macOS setup (Apple Silicon CPU)
 

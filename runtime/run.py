@@ -36,11 +36,8 @@ def main():
         config = {**expected, "source": model["source"], "hierarchy": model["hierarchy"]}
         engine = args.engine.resolve()
         libraries = [engine / "bin-unlock-parallel", engine / "cuda/lib"]
-        env = {
-            **os.environ,
-            "LD_LIBRARY_PATH": ":".join(map(str, libraries)),
-            "LD_PRELOAD": str(args.shim.resolve(strict=True)),
-        }
+        env = {**os.environ, "LD_LIBRARY_PATH": ":".join(map(str, libraries)),
+               "LD_PRELOAD": str(args.shim.resolve(strict=True))}
         with tempfile.TemporaryDirectory() as temporary:
             manifest = Path(temporary) / "manifest.json"
             manifest.write_text(json.dumps(config) + "\n")

@@ -73,6 +73,7 @@ LinuxのCPU版は公開されているllama.cppからビルドできます。[�
 - `--split-mode layer|none` は複数GPUへの分散方法を指定します。既定の `layer` が安全です。`none` は1枚のGPUにまとめます。
 - `--main-gpu N` は `--split-mode none` のときに使うGPUを指定します。
 - `--tensor-split W0,W1` は自動配分を上書きします（上級者向け）。値はllama.cppの論理レイヤー数に対応し、ループ層モデルでは拡張されるため、通常は自動配分の方が適切です。
+- NCCLがない環境では、1枚に収まるモデルを複数GPUに分散すると単独GPUより遅くなる場合があります（NCCLなし2 GPUのWindows機で約8%を実測。`CUDA_VISIBLE_DEVICES` で絞れます）。デバイス構成により末尾精度の丸めが変わり、出力がわずかに変わることがあります。
 
 ## macOSでの準備（Apple Silicon CPU）
 

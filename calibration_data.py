@@ -4,9 +4,93 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 
 from gguf import GGUFWriter
 import numpy as np
+
+
+class WorkerTokenizer:
+    """Persistent tokenize-portable worker serving many batches over one process.
+
+    encode_examples() spawns a worker per call; calibration issues several
+    back-to-back batches (binary search, train/validation), so reusing one
+    process removes repeated spawn and vocabulary-load latency. The worker
+    handles each input line independently, so batching is result-identical.
+    """
+
+    def __init__(self, worker, source):
+        self.proc = subprocess.Popen(
+            [str(worker.resolve()), "tokenize-portable", str(source)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", bufsize=1, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
+        # Drain stderr concurrently: the worker logs vocabulary loading to
+        # stderr, and a full pipe would block it before it reads stdin.
+        self._err_lines = []
+        self._err_thread = threading.Thread(target=self._pump_stderr, daemon=True)
+        self._err_thread.start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def _pump_stderr(self):
+        try:
+            for line in self.proc.stderr:
+                self._err_lines.append(line)
+        except (ValueError, OSError):
+            pass
+
+    def _stderr_tail(self):
+        return "".join(self._err_lines).strip().splitlines()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self):
+        proc = self.proc
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        self._err_thread.join(timeout=30)
+
+    def encode(self, rows):
+        proc = self.proc
+        proc.stdin.write("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
+        proc.stdin.flush()
+        lines = []
+        append = lines.append
+        for _ in rows:
+            line = proc.stdout.readline()
+            if not line:
+                proc.wait(timeout=60)
+                self._err_thread.join(timeout=30)
+                details = self._stderr_tail()
+                raise ValueError(details[-1] if details else "tokenizer worker exited")
+            append(line)
+        encoded = [json.loads(line) for line in lines]
+        if len(encoded) != len(rows):
+            raise ValueError("tokenizer returned an incomplete calibration batch")
+        return encoded
+
+    def tokenize(self, rows, maximum, chunk):
+        encoded = self.encode(rows)
+        if any(not chunk <= row["prompt_tokens"] < len(row["ids"]) <= maximum for row in encoded):
+            raise ValueError("every calibration prompt must reach its first chunk and fit the token budget")
+        return encoded
 
 
 class TorchBackendUnavailable(ValueError):
@@ -19,7 +103,7 @@ def examples(file):
         example = json.loads(line)
         if not all(isinstance(example[k], str) and example[k] for k in ("prompt", "response")):
             raise ValueError(f"{file} requires nonempty prompt and response strings")
-        rows.append({key: example[key] for key in ("prompt", "response")})
+        rows.append({"prompt": example["prompt"], "response": example["response"]})
     if not rows:
         raise ValueError(f"{file} contains no examples")
     return rows
@@ -40,8 +124,7 @@ def encode_examples(worker, source, rows):
 
 def tokenize(worker, source, rows, maximum, chunk):
     encoded = encode_examples(worker, source, rows)
-    if any(
-            not chunk <= row["prompt_tokens"] < len(row["ids"]) <= maximum for row in encoded):
+    if any(not chunk <= row["prompt_tokens"] < len(row["ids"]) <= maximum for row in encoded):
         raise ValueError("every calibration prompt must reach its first chunk and fit the token budget")
     return encoded
 

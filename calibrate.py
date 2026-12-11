@@ -11,8 +11,7 @@ from calibration_data import TorchBackendUnavailable, examples, tokenize, write_
 class Hierarchy(nn.Module):
     def __init__(self,width,chunk,prefix,rank,scale,mtp_steps=0,mtp_rank=None):
         super().__init__()
-        self.width,self.chunk,self.prefix=width,chunk,prefix
-        self.mtp_steps=mtp_steps
+        self.width,self.chunk,self.prefix,self.mtp_steps=width,chunk,prefix,mtp_steps
         self.mtp_rank=mtp_rank or rank
         self.register_buffer("scale",torch.tensor(scale))
         self.chunk_weights=nn.Parameter(torch.linspace(-.5,.5,chunk))
@@ -62,8 +61,7 @@ class Hierarchy(nn.Module):
 def teacher_targets(model,rows,chunk,tail,device,max_cache_bytes=256<<20):
     output=model.get_output_embeddings()
     vocab=output.weight.shape[0] if output is not None else model.get_input_embeddings().weight.shape[0]
-    needed=sum((len(r["ids"])-(r["prompt_tokens"]-(tail if tail else r["prompt_tokens"]%chunk)))*vocab*2 for r in rows)
-    if needed>max_cache_bytes:
+    if sum((len(r["ids"])-(r["prompt_tokens"]-(tail if tail else r["prompt_tokens"]%chunk)))*vocab*2 for r in rows)>max_cache_bytes:
         return None
     targets=[]
     with torch.no_grad():
@@ -81,59 +79,61 @@ def nll(model,hierarchy,row,tail,device,teacher=None):
     with torch.no_grad():
         embeddings=model.get_input_embeddings()(ids)
     offset=row["prompt_tokens"]
-    chunk=hierarchy.chunk
+    chunk,prefix,width=hierarchy.chunk,hierarchy.prefix,hierarchy.width
     initial_tail=tail if tail else offset%chunk
-    start_archived=offset-initial_tail
-    archived=start_archived
+    archived=start_archived=offset-initial_tail
     partial=archived%chunk
-    current=embeddings[archived:offset]
-    position=offset
+    current,position=embeddings[archived:offset],offset
+    n_ids=len(ids)
     if teacher is not None and not isinstance(teacher,torch.Tensor):
         with torch.no_grad():
             teacher=model(input_ids=ids[:-1][None],use_cache=False).logits[0,start_archived-1:].detach()
+    # One bulk host-to-device transfer beats per-chunk transfers on CUDA;
+    # on CPU the per-slice conversion stays cache-resident instead.
+    if teacher is not None and device.type!="cpu":
+        teacher=teacher.to(device=device,dtype=torch.float32)
     loss=embeddings.new_zeros((),dtype=torch.float32)
     kl=embeddings.new_zeros((),dtype=torch.float32)
     kl_tokens=0
-    while position<len(ids):
+    summarize=hierarchy.summarize
+    condition=hierarchy.condition
+    base_model=model.base_model
+    full_model=model
+    emb_dtype=embeddings.dtype
+    while position<n_ids:
         archive=embeddings[:archived]
         if partial:
             archive=F.pad(archive,(0,0,chunk-partial,0))
-        summary=hierarchy.summarize(archive.reshape(-1,chunk,hierarchy.width),partial).to(embeddings.dtype)
-        parent=model.base_model(inputs_embeds=summary[None],use_cache=False).last_hidden_state[0,-1]
-        local=hierarchy.condition(parent).to(embeddings.dtype)
-        room=chunk+tail-len(current)
-        count=min(len(ids)-position,room)
+        summary=summarize(archive.reshape(-1,chunk,width),partial).to(emb_dtype)
+        parent=base_model(inputs_embeds=summary[None],use_cache=False).last_hidden_state[0,-1]
+        local=condition(parent).to(emb_dtype)
+        count=min(n_ids-position,chunk+tail-len(current))
         inputs=torch.cat((local,current,embeddings[position:position+count-1]),dim=0)
-        all_logits=model(inputs_embeds=inputs[None],use_cache=False).logits[0]
-        predictions=all_logits[-count:]
-        loss=loss+F.cross_entropy(predictions.float(),ids[position:position+count],reduction="sum")
+        all_logits=full_model(inputs_embeds=inputs[None],use_cache=False).logits[0]
+        loss=loss+F.cross_entropy(all_logits[-count:].float(),ids[position:position+count],reduction="sum")
         if teacher is not None:
-            student=all_logits[hierarchy.prefix-1:].float()
-            ref=teacher[archived-start_archived:position+count-start_archived].to(device=device,dtype=torch.float32)
+            student=all_logits[prefix-1:].float()
+            sl=teacher[archived-start_archived:position+count-start_archived]
+            ref=sl if device.type!="cpu" else sl.to(device=device,dtype=torch.float32)
             kl=kl+F.kl_div(F.log_softmax(student,dim=-1),F.log_softmax(ref,dim=-1),log_target=True,reduction="sum")
             kl_tokens+=student.shape[0]
         position+=count
-        if position<len(ids):
+        if position<n_ids:
             archived+=chunk
             current=embeddings[archived:position]
-    ce=loss/(len(ids)-offset)
+    ce=loss/(n_ids-offset)
     return ce+kl/kl_tokens if teacher is not None else ce
 
 
 def evaluate(model,hierarchy,rows,tail,device):
-    with torch.no_grad():
-        return sum(nll(model,hierarchy,row,tail,device).item() for row in rows)/len(rows)
+    with torch.no_grad(): return sum(nll(model,hierarchy,row,tail,device).item() for row in rows)/len(rows)
 
 
 def project_output_logits(model,states):
     head=model.get_output_embeddings()
-    if head is None:
-        weight=model.get_input_embeddings().weight.float()
-        logits=F.linear(states.float(),weight)
-    else:
-        weight=head.weight.float()
-        bias=head.bias.float() if getattr(head,"bias",None) is not None else None
-        logits=F.linear(states.float(),weight,bias)
+    weight=(model.get_input_embeddings().weight if head is None else head.weight).float()
+    bias=None if head is None else (head.bias.float() if getattr(head,"bias",None) is not None else None)
+    logits=F.linear(states.float(),weight,bias)
     cap=getattr(model.config,"final_logit_softcap",None)
     if cap is not None and cap>0:
         logits=torch.tanh(logits/cap)*cap
@@ -141,31 +141,32 @@ def project_output_logits(model,states):
 
 
 def collect_mtp_samples(model,hierarchy,rows,tail,device):
-    k=hierarchy.mtp_steps
+    k,chunk,width,prefix=hierarchy.mtp_steps,hierarchy.chunk,hierarchy.width,hierarchy.prefix
+    k_idx=torch.arange(k,device=device)[None,:]
+    summarize,condition,base_model=hierarchy.summarize,hierarchy.condition,model.base_model
     h_list,e_list,th_list,tid_list,mask_list=[],[],[],[],[]
     with torch.no_grad():
         for row in rows:
             ids=torch.tensor(row["ids"],device=device)
             embeddings=model.get_input_embeddings()(ids)
+            emb_dtype=embeddings.dtype
             offset=row["prompt_tokens"]
-            chunk=hierarchy.chunk
             initial_tail=tail if tail else offset%chunk
             archived=offset-initial_tail
             partial=archived%chunk
-            current=embeddings[archived:offset]
-            position=offset
-            while position<len(ids):
+            current,position=embeddings[archived:offset],offset
+            n_ids=len(ids)
+            while position<n_ids:
                 archive=embeddings[:archived]
                 if partial:
                     archive=F.pad(archive,(0,0,chunk-partial,0))
-                summary=hierarchy.summarize(archive.reshape(-1,chunk,hierarchy.width),partial).to(embeddings.dtype)
-                parent=model.base_model(inputs_embeds=summary[None],use_cache=False).last_hidden_state[0,-1]
-                local=hierarchy.condition(parent).to(embeddings.dtype)
-                room=chunk+tail-len(current)
-                count=min(len(ids)-position,room)
+                summary=summarize(archive.reshape(-1,chunk,width),partial).to(emb_dtype)
+                parent=base_model(inputs_embeds=summary[None],use_cache=False).last_hidden_state[0,-1]
+                local=condition(parent).to(emb_dtype)
+                count=min(n_ids-position,chunk+tail-len(current))
                 inputs=torch.cat((local,current,embeddings[position:position+count-1]),dim=0)
-                hidden=model.base_model(inputs_embeds=inputs[None],use_cache=False).last_hidden_state[0]
-                local_hidden=hidden[hierarchy.prefix-1:].float()
+                hidden=base_model(inputs_embeds=inputs[None],use_cache=False).last_hidden_state[0]
+                local_hidden=hidden[prefix-1:].float()
                 local_ids=ids[archived:position+count]
                 local_emb=embeddings[archived:position+count].float()
                 span=len(local_ids)
@@ -173,7 +174,7 @@ def collect_mtp_samples(model,hierarchy,rows,tail,device):
                     # Vectorized packing of the (span-1) next-token windows.
                     # Identical to the previous per-token loop, but issued as
                     # batched index/mask ops instead of N Python iterations.
-                    count_idx=torch.arange(span-1,device=device)[:,None]+1+torch.arange(k,device=device)[None,:]
+                    count_idx=torch.arange(span-1,device=device)[:,None]+1+k_idx
                     valid=count_idx<span
                     clipped=count_idx.clamp_max(span-1)
                     th_window=local_hidden[clipped].masked_fill(~valid.unsqueeze(-1),0)
@@ -184,7 +185,7 @@ def collect_mtp_samples(model,hierarchy,rows,tail,device):
                     tid_list.append(tid_window)
                     mask_list.append(valid)
                 position+=count
-                if position<len(ids):
+                if position<n_ids:
                     archived+=chunk
                     current=embeddings[archived:position]
     if not h_list:
@@ -233,9 +234,10 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
     if not np.isfinite(initial_loss):
         raise ValueError("non-finite initial MTP validation loss")
     mtp_params=[hierarchy.mtp_down.weight,hierarchy.mtp_up.weight]
+    snapshot=lambda:{k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()
+                     if k.startswith("mtp_")}
     best_loss,best_acc=initial_loss,initial_acc
-    best_weights={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()
-                  if k.startswith("mtp_")}
+    best_weights=snapshot()
     mtp_steps_total=max(32,steps*4)
     mtp_lr=max(lr*10.0,3e-3)
     optimizer=torch.optim.AdamW(mtp_params,lr=mtp_lr,weight_decay=0.0)
@@ -245,12 +247,8 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
     eval_every=max(1,mtp_steps_total//4)
     for step in range(mtp_steps_total):
         optimizer.zero_grad()
-        if batch_size<len(h):
-            indices=torch.randint(0,len(h),(batch_size,),device=device)
-            loss,_=mtp_batch_loss(model,hierarchy,h[indices],e[indices],
-                                  th[indices],tid[indices],mask[indices])
-        else:
-            loss,_=mtp_batch_loss(model,hierarchy,h,e,th,tid,mask)
+        pick=torch.randint(0,len(h),(batch_size,),device=device) if batch_size<len(h) else slice(None)
+        loss,_=mtp_batch_loss(model,hierarchy,h[pick],e[pick],th[pick],tid[pick],mask[pick])
         if not torch.isfinite(loss):
             raise ValueError("non-finite MTP calibration loss")
         loss.backward()
@@ -261,8 +259,7 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
             val_loss,val_acc=evaluate_mtp(model,hierarchy,val_samples)
             if np.isfinite(val_loss) and val_loss<best_loss:
                 best_loss,best_acc=val_loss,val_acc
-                best_weights={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()
-                              if k.startswith("mtp_")}
+                best_weights=snapshot()
     state=hierarchy.state_dict()
     for key,value in best_weights.items():
         state[key]=value.to(device)
@@ -304,8 +301,10 @@ def train(args,source,source_sha,path):
     train_raw,eval_raw=examples(args.train),examples(args.validation)
     if {r["prompt"] for r in train_raw}&{r["prompt"] for r in eval_raw}:
         raise ValueError("the calibration and validation prompts must be distinct")
-    training=tokenize(args.worker,source,train_raw,args.calibration_max_tokens,args.chunk)
-    validation=tokenize(args.worker,source,eval_raw,args.calibration_max_tokens,args.chunk)
+    from calibration_data import WorkerTokenizer
+    with WorkerTokenizer(args.worker,source) as tokenizer:
+        training=tokenizer.tokenize(train_raw,args.calibration_max_tokens,args.chunk)
+        validation=tokenizer.tokenize(eval_raw,args.calibration_max_tokens,args.chunk)
     try:
         model=AutoModelForCausalLM.from_pretrained(str(source.parent),
             gguf_file=source.name,local_files_only=True,dtype=torch.float32)
@@ -321,17 +320,16 @@ def train(args,source,source_sha,path):
                         mtp_steps=mtp_steps,mtp_rank=mtp_rank).to(device)
     before=evaluate(model,hierarchy,validation,args.tail,device)
     if not np.isfinite(before):raise ValueError("non-finite held-out calibration metric")
+    snapshot=lambda:{k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()}
     best_nll,best_gain=before,1.0
-    best_state={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()}
+    best_state=snapshot()
     for gain in (0.1,0.3):
-        with torch.no_grad():
-            hierarchy.converter_gate.fill_(gain)
+        with torch.no_grad(): hierarchy.converter_gate.fill_(gain)
         score=evaluate(model,hierarchy,validation,args.tail,device)
         if np.isfinite(score) and score<best_nll:
             best_nll,best_gain=score,gain
-            best_state={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()}
-    with torch.no_grad():
-        hierarchy.converter_gate.fill_(best_gain)
+            best_state=snapshot()
+    with torch.no_grad(): hierarchy.converter_gate.fill_(best_gain)
     teachers=teacher_targets(model,training,args.chunk,args.tail,device)
     base_params=[p for name,p in hierarchy.named_parameters() if not name.startswith("mtp_")]
     optimizer=torch.optim.AdamW(base_params,lr=args.lr,weight_decay=0.0)
@@ -351,7 +349,7 @@ def train(args,source,source_sha,path):
             score=evaluate(model,hierarchy,validation,args.tail,device)
             if np.isfinite(score) and score<best_nll:
                 best_nll=score
-                best_state={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()}
+                best_state=snapshot()
     hierarchy.load_state_dict({k:v.to(device) for k,v in best_state.items()})
     after=best_nll
     audit={"validation_nll_initial":before,"validation_nll_final":after,
@@ -361,6 +359,6 @@ def train(args,source,source_sha,path):
     if mtp_steps>0:
         audit.update(train_mtp(model,hierarchy,training,validation,args.tail,args.steps,args.lr,device))
     for label,file in (("train",args.train),("validation",args.validation)):
-        with file.open("rb") as stream:audit[label+"_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
+        with file.open("rb") as stream: audit[label+"_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
     export(hierarchy,path,source_sha,config,audit)
     return audit

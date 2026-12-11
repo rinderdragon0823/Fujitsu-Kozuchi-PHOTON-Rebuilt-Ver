@@ -175,27 +175,10 @@ public:
     float fine_skip_weight = 0.0f;
 };
 
-static json retrofit_token_score(const std::vector<float> & scores, llama_token target) {
-    require(target >= 0 && static_cast<size_t>(target) < scores.size(), "invalid study target token");
-    const auto best = std::max_element(scores.begin(), scores.end());
-    require(std::isfinite(*best) && std::isfinite(scores[target]), "non-finite study score");
-    double normalizer = 0;
-    int rank = 1;
-    for (const auto score : scores) {
-        normalizer += std::exp(static_cast<double>(score) - *best);
-        rank += score > scores[target];
-    }
-    return {{"argmax", best - scores.begin()}, {"rank", rank},
-            {"log_probability", static_cast<double>(scores[target]) - *best - std::log(normalizer)}};
-}
-
 static json generate_retrofit(const RetrofitHierarchy & hierarchy, Weights & weights, llama_model * model,
                               const std::vector<llama_token> & prompt, int budget, int threads,
                               llama_sampler * sampler, const TextBoundary & boundary,
-                              const TokenObserver & observe, ResponseStarts starts,
-                              json * diagnostic = nullptr, llama_token study_target = LLAMA_TOKEN_NULL,
-                              json * footprint = nullptr, bool omit_initial_prefix = false,
-                              json * first_transition = nullptr, bool study_retention = false) {
+                              const TokenObserver & observe, ResponseStarts starts) {
     using Row = RetrofitHierarchy::Row;
     using Rows = RetrofitHierarchy::Rows;
     using Clock = std::chrono::steady_clock;
@@ -212,7 +195,7 @@ static json generate_retrofit(const RetrofitHierarchy & hierarchy, Weights & wei
     }
     const auto before_prefill = Clock::now();
 
-    Rows raw, actual, prior_actual;
+    Rows raw, actual;
     Row parent = fine.start;
     Row top = upper ? upper->start : Row{};
     Row previous_top = top;
@@ -225,9 +208,6 @@ static json generate_retrofit(const RetrofitHierarchy & hierarchy, Weights & wei
                 top_encoder->step(upper->compress(actual));
                 previous_top = std::move(top);
                 top = top_encoder->hidden();
-                if (study_target != LLAMA_TOKEN_NULL) {
-                    prior_actual = std::move(actual);
-                }
                 actual.clear();
             }
         }
@@ -248,7 +228,7 @@ static json generate_retrofit(const RetrofitHierarchy & hierarchy, Weights & wei
     };
     const auto reset_local = [&] {
         local.reset();
-        auto slots = omit_initial_prefix && fine_encoder.position == 0 ? Rows{} : fine.condition(local_parent());
+        auto slots = fine.condition(local_parent());
         slots.insert(slots.end(), raw.begin(), raw.end());
         local.append_latents(slots);
     };
@@ -282,98 +262,7 @@ static json generate_retrofit(const RetrofitHierarchy & hierarchy, Weights & wei
     reset_local();
     local.synchronize();
     const auto prefilled = Clock::now();
-    if (footprint) {
-        size_t latent_elements = parent.size() + top.size() + previous_top.size();
-        for (const auto * rows : {&raw, &actual, &prior_actual}) {
-            for (const auto & row : *rows) {
-                latent_elements += row.size();
-            }
-        }
-        *footprint = {{"mode", "retrofit"}, {"prompt_tokens", prompt.size()},
-                      {"prefill_seconds", std::chrono::duration<double>(prefilled - before_prefill).count()},
-                      {"sessions", {{"fine_encoder", fine_encoder.state_footprint()},
-                                    {"local_decoder", local.state_footprint()}}},
-                      {"retained_latent_bytes", latent_elements * sizeof(float)}};
-        if (upper) {
-            (*footprint)["sessions"]["top_encoder"] = top_encoder->state_footprint();
-            (*footprint)["sessions"]["upper_decoder"] = upper_decoder->state_footprint();
-        }
-        return {};
-    }
     const auto * vocab = llama_model_get_vocab(model);
-    if (study_target != LLAMA_TOKEN_NULL) {
-        require(diagnostic != nullptr, "missing study output");
-        const auto vocabulary = llama_vocab_n_tokens(vocab);
-        // Alternate parents are evaluated in a fresh local KV. They never reach generation.
-        const auto with_parent = [&](const Row & variant) {
-            auto slots = fine.condition(variant);
-            slots.insert(slots.end(), raw.begin(), raw.end());
-            local.reset();
-            local.append_latents(slots);
-            return retrofit_token_score(local.logits(vocabulary), study_target);
-        };
-        *diagnostic = {
-            {"deployed", retrofit_token_score(local.logits(vocabulary), study_target)},
-            {"starting_latent", with_parent(fine.start)},
-        };
-        if (hierarchy.fine_skip) {
-            (*diagnostic)["reconstructed_without_fine_skip"] = with_parent(parent);
-        }
-        if (complete) {
-            (*diagnostic)["fine_encoder"] = with_parent(fine_encoder.hidden());
-        }
-        if (upper && complete) {
-            const auto & actual_group = actual.empty() ? prior_actual : actual;
-            require(!actual_group.empty(), "missing causal upper training states");
-            auto slots = upper->condition(actual.empty() ? previous_top : top);
-            slots.insert(slots.end(), actual_group.begin(), actual_group.end() - 1);
-            upper_decoder->reset();
-            upper_decoder->append_latents(slots);
-            (*diagnostic)["teacher_forced_upper"] = with_parent(upper_decoder->hidden());
-        }
-        if (study_retention && complete) {
-            Session comparison(model, fine.prefix + fine.chunk + 8, threads, false);
-            const auto conditioned = fine.condition(local_parent());
-            const auto score = [&](Rows slots, const Rows & recent) {
-                slots.insert(slots.end(), recent.begin(), recent.end());
-                slots.insert(slots.end(), raw.begin(), raw.end());
-                comparison.reset();
-                comparison.append_latents(slots);
-                return retrofit_token_score(comparison.logits(vocabulary), study_target);
-            };
-            if (!raw.empty()) {
-                (*diagnostic)["local_only"] = score({}, {});
-            }
-            for (const int retained : {1, 4, 8}) {
-                if (retained > archived) {
-                    continue;
-                }
-                Rows recent;
-                for (int index = archived - retained; index < archived; ++index) {
-                    recent.push_back(weights.normalized_embedding(prompt[index]));
-                }
-                const auto key = std::to_string(retained);
-                (*diagnostic)["condition_and_tail_" + key] = score(conditioned, recent);
-                (*diagnostic)["tail_only_" + key] = score({}, recent);
-            }
-        }
-        return {};
-    }
-    if (diagnostic) {
-        const auto fused = local_parent();
-        auto all_local = fine.condition(fused);
-        *diagnostic = {{"logits", local.logits(llama_vocab_n_tokens(vocab))}, {"preceding_parent", fused},
-                       {"local_prefix", all_local}, {"local_tail_embeds", raw}};
-        Session reference_session(model, fine.prefix + fine.chunk, threads, false);
-        reference_session.prefill_latents(all_local, true, false);
-        if (!raw.empty()) {
-            reference_session.append(prompt.data() + archived, raw.size());
-        }
-        (*diagnostic)["split_local_logits"] = reference_session.logits(llama_vocab_n_tokens(vocab));
-        if (upper) {
-            (*diagnostic)["top_parent"] = top;
-        }
-    }
     ResponsePrefix response(std::move(starts));
     std::vector<llama_token> tokens;
     bool in_text = true, stopped = false;
@@ -411,11 +300,6 @@ static json generate_retrofit(const RetrofitHierarchy & hierarchy, Weights & wei
             parent = fine_encoder.hidden();
         }
         reset_local();
-        if (first_transition && fine_encoder.position == 1) {
-            *first_transition = {{"logits", local.logits(llama_vocab_n_tokens(vocab))},
-                                 {"preceding_parent", local_parent()},
-                                 {"input_positions", prompt.size() + tokens.size()}};
-        }
     }
     return {{"mode", hierarchy.fine_skip ? "retrofit_hiergen_fine_skip" : "retrofit_hiergen_paper"},
             {"tokens", tokens}, {"text", detokenize(vocab, tokens)},

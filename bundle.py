@@ -11,24 +11,20 @@ MAGIC=b"PHOTON1\n"
 ALIGNMENT=4096
 HEADER_LIMIT=128*1024
 PARTS=("base.gguf","hierarchy.gguf")
+_HEX=frozenset("0123456789abcdef")
 
 
 def aligned(offset):
     return (offset+ALIGNMENT-1)//ALIGNMENT*ALIGNMENT
 
 
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
 def copy_verified(source,destination,length,expected):
     digest=hashlib.sha256()
-    remaining=length
-    while remaining:
-        data=source.read(min(remaining,8*1024*1024))
+    while length:
+        data=source.read(min(length,8*1024*1024))
         if not data:
             raise ValueError("truncated PHOTON payload")
-        remaining-=len(data)
+        length-=len(data)
         digest.update(data)
         destination.write(data)
     if digest.hexdigest()!=expected:
@@ -37,10 +33,8 @@ def copy_verified(source,destination,length,expected):
 
 def pack(manifest,destination):
     from converter import PORTABLE
-    if manifest.get("format")!=PORTABLE:
-        raise ValueError("pack expects a portable HierGen manifest")
-    if destination.suffix.lower()!=".photon":
-        raise ValueError("output path must end in .photon")
+    if manifest.get("format")!=PORTABLE or destination.suffix.lower()!=".photon":
+        raise ValueError("pack expects a portable HierGen manifest and a .photon destination")
     hierarchy=dict(manifest["hierarchy"])
     files=[Path(manifest["source"]["path"]),Path(hierarchy["weights"])]
     fingerprints=[hierarchy["source_sha256"],hierarchy["weights_sha256"]]
@@ -49,9 +43,9 @@ def pack(manifest,destination):
     entries=[]
     offset=0
     for name,path,checksum in zip(PARTS,files,fingerprints,strict=True):
-        length=path.stat().st_size
-        entries.append({"name":name,"offset":offset,"size":length,"sha256":checksum})
-        offset=aligned(offset+length)
+        size=path.stat().st_size
+        entries.append({"name":name,"offset":offset,"size":size,"sha256":checksum})
+        offset=aligned(offset+size)
     header=json.dumps({"format":"photon-container","version":1,"entries":entries,"runtime":manifest},
         separators=(",",":"),ensure_ascii=False).encode("utf-8")
     if len(header)>HEADER_LIMIT:
@@ -83,7 +77,7 @@ def inspect(stream):
     prefix=stream.read(16)
     if len(prefix)!=16 or prefix[:8]!=MAGIC:
         raise ValueError("invalid PHOTON v1 file header")
-    length=struct.unpack("<Q",prefix[8:])[0]
+    (length,)=struct.unpack("<Q",prefix[8:])
     if not 1<=length<=HEADER_LIMIT:
         raise ValueError("invalid PHOTON header length")
     raw=stream.read(length)
@@ -99,26 +93,34 @@ def inspect(stream):
     runtime=header["runtime"]
     if runtime["format"]!=PORTABLE:
         raise ValueError("unsupported PHOTON runtime configuration")
-    hierarchy=runtime["hierarchy"]
-    source=runtime["source"]
-    checksums=(hierarchy["source_sha256"],hierarchy["weights_sha256"])
+    hierarchy,source=runtime["hierarchy"],runtime["source"]
     if (source["path"],hierarchy["weights"])!=PARTS:
         raise ValueError("invalid PHOTON managed paths")
+    checksums=(hierarchy["source_sha256"],hierarchy["weights_sha256"])
     offset=0
     for entry,checksum in zip(entries,checksums,strict=True):
         if (type(entry["size"]) is not int or entry["size"]<=0
                 or type(entry["offset"]) is not int or entry["offset"]!=offset):
             raise ValueError("invalid PHOTON payload extent")
-        if (entry["sha256"]!=checksum or not isinstance(checksum,str) or len(checksum)!=64
-                or any(c not in "0123456789abcdef" for c in checksum)):
+        if (entry["sha256"]!=checksum or not isinstance(checksum,str)
+                or len(checksum)!=64 or any(c not in _HEX for c in checksum)):
             raise ValueError("invalid PHOTON payload fingerprint")
         offset=aligned(offset+entry["size"])
     start=aligned(16+length)
-    expected=start+entries[-1]["offset"]+entries[-1]["size"]
     stream.seek(0,os.SEEK_END)
-    if stream.tell()!=expected or entries[0]["size"]!=source["bytes"]:
+    if stream.tell()!=start+entries[-1]["offset"]+entries[-1]["size"] or entries[0]["size"]!=source["bytes"]:
         raise ValueError("unexpected PHOTON file size")
-    return header,start,sha(raw)
+    return header,start,hashlib.sha256(raw).hexdigest()
+
+
+def snapshot_path(folder):
+    return folder/".verified.json"
+
+
+def snapshot_entries(header,folder):
+    return {entry["name"]:{"size":entry["size"],
+            "mtime_ns":(folder/entry["name"]).stat().st_mtime_ns,"sha256":entry["sha256"]}
+            for entry in header["entries"]}
 
 
 def resolve(bundle,cache):
@@ -129,6 +131,34 @@ def resolve(bundle,cache):
         header,start,key=inspect(stream)
         cache.mkdir(parents=True,exist_ok=True)
         folder=cache/key
+        def verify():
+            for entry in header["entries"]:
+                path=folder/entry["name"]
+                if path.stat().st_size!=entry["size"] or digest(path)!=entry["sha256"]:
+                    raise ValueError(f"cached PHOTON payload fingerprint mismatch: {path.name}")
+            snapshot_path(folder).write_text(json.dumps(snapshot_entries(header,folder),sort_keys=True),
+                                             encoding="utf-8")
+        def trusted():
+            # A repeat launch skips re-hashing gigabytes when size, mtime and
+            # the previously verified fingerprint all still match. Any size or
+            # mtime change falls back to a full digest, so corruption is still
+            # detected; only mtime-preserving tampering would be missed.
+            try:
+                recorded=json.loads(snapshot_path(folder).read_text(encoding="utf-8"))
+            except (OSError,ValueError):
+                return False
+            for entry in header["entries"]:
+                rec=recorded.get(entry["name"])
+                if not isinstance(rec,dict) or rec.get("sha256")!=entry["sha256"]:
+                    return False
+                try:
+                    st=(folder/entry["name"]).stat()
+                except OSError:
+                    return False
+                if st.st_size!=entry["size"] or st.st_size!=rec.get("size") \
+                        or st.st_mtime_ns!=rec.get("mtime_ns"):
+                    return False
+            return True
         if not folder.exists():
             with tempfile.TemporaryDirectory(dir=cache) as temporary:
                 new=Path(temporary)/"bundle"
@@ -137,17 +167,15 @@ def resolve(bundle,cache):
                     stream.seek(start+entry["offset"])
                     with (new/entry["name"]).open("xb") as output:
                         copy_verified(stream,output,entry["size"],entry["sha256"])
+                snapshot_path(new).write_text(json.dumps(snapshot_entries(header,new),sort_keys=True),
+                                              encoding="utf-8")
                 try:
                     new.rename(folder)
                 except OSError:
                     if not folder.is_dir():
                         raise
-                else:
-                    return runtime_config(header,folder)
-        for entry in header["entries"]:
-            path=folder/entry["name"]
-            if path.stat().st_size!=entry["size"] or digest(path)!=entry["sha256"]:
-                raise ValueError(f"cached PHOTON payload fingerprint mismatch: {path.name}")
+        if not trusted():
+            verify()
     return runtime_config(header,folder)
 
 

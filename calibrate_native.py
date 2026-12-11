@@ -21,8 +21,10 @@ def train(args, source, source_sha, output):
     train_rows, eval_rows = examples(args.train), examples(args.validation)
     if {row["prompt"] for row in train_rows} & {row["prompt"] for row in eval_rows}:
         raise ValueError("the calibration and validation prompts must be distinct")
-    training = tokenize(args.worker, source, train_rows, args.calibration_max_tokens, chunk)
-    validation = tokenize(args.worker, source, eval_rows, args.calibration_max_tokens, chunk)
+    from calibration_data import WorkerTokenizer
+    with WorkerTokenizer(args.worker, source) as tokenizer:
+        training = tokenizer.tokenize(train_rows, args.calibration_max_tokens, chunk)
+        validation = tokenizer.tokenize(eval_rows, args.calibration_max_tokens, chunk)
     table = next(tensor for tensor in GGUFReader(source).tensors if tensor.name == "token_embd.weight")
     width = int(table.shape[0])
     indices = np.linspace(0, len(table.data) - 1, min(512, len(table.data)), dtype=np.int64)
@@ -35,22 +37,26 @@ def train(args, source, source_sha, output):
               "prompt_tail_tokens": args.tail, "training_steps": args.steps}
     positions = np.linspace(-1, 1, chunk, dtype=np.float32)
     slots = np.arange(prefix - 1, -1, -1, dtype=np.float32)
-    tensors = {
-        "chunk_down": np.zeros((rank, 4 * width), dtype=np.float32),
-        "chunk_up": np.zeros((width, rank), dtype=np.float32),
-        "converter_down": np.zeros((rank, width), dtype=np.float32),
-        "converter_up": np.zeros((prefix * width, rank), dtype=np.float32),
-        "converter_bias": np.zeros((prefix, width), dtype=np.float32),
-        "embedding_rms": np.array([scale], dtype=np.float32),
-    }
+    tensors = {}
+    for name, shape in (("chunk_down", (rank, 4 * width)), ("chunk_up", (width, rank)),
+                        ("converter_down", (rank, width)), ("converter_up", (prefix * width, rank)),
+                        ("converter_bias", (prefix, width))):
+        tensors[name] = np.zeros(shape, dtype=np.float32)
+    tensors["embedding_rms"] = np.array([scale], dtype=np.float32)
+    log_weights = None
+    last_slope = None
 
     def parameters(slope, gain, taper=1.0):
-        logits = positions * slope
-        weights = np.exp(logits - logits.max())
+        nonlocal log_weights, last_slope
+        if last_slope is None or slope != last_slope:
+            logits = positions * slope
+            weights = np.exp(logits - logits.max())
+            log_weights = weights / weights.sum(dtype=np.float64)
+            last_slope = slope
         gates = (gain * np.power(taper, slots))[:, None]
         return {
             **tensors,
-            "chunk_weights": weights / weights.sum(dtype=np.float64),
+            "chunk_weights": log_weights,
             "converter_gate": np.broadcast_to(gates, (prefix, width)).astype(np.float32),
         }
 
@@ -113,17 +119,11 @@ def train(args, source, source_sha, output):
                         if abs(value - base[axis]) < 1e-6:
                             continue
                         candidate = base[:axis] + (value,) + base[axis + 1:]
-                        loss = score(candidate, training)
-                        if loss < best_train:
+                        if (loss := score(candidate, training)) < best_train:
                             point, best_train, improved = candidate, loss, True
                     if not improved:
                         deltas[axis] *= 0.5
-                if point == baseline:
-                    after = before
-                elif point == zero_point:
-                    after = zero_val
-                else:
-                    after = score(point, validation)
+                after = before if point == baseline else zero_val if point == zero_point else score(point, validation)
                 if math.isfinite(zero_val) and (not math.isfinite(after) or zero_val < after):
                     point, after = zero_point, zero_val
                 if not math.isfinite(after) or after > before:
