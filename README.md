@@ -5,11 +5,17 @@ Dr. Yuma Ichikawa of Fujitsu's Artificial Intelligence Research Institute grante
 PHOTON Rebuilt was independently implemented using the published PHOTON paper as a reference.  
 This is an unofficial implementation, not an official Fujitsu project.
 
-[日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Credits](CREDITS.md)
+[日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Credits](CREDITS.md) · [PHOTON-Adapter](PHOTON-ADAPTER.md)
 
 PHOTON Rebuilt converts compatible GGUF text models into `.photon` bundles for local inference with PHOTON HierGen. **Shino Engine** is the runtime that runs these bundles. A bundle contains the original model weights, hierarchy weights, and runtime configuration. The original weights are stored byte for byte.
 
-## α1.2.1 (experimental)
+## α1.3 (experimental prerelease)
+
+[α1.3 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.3-alpha) · [Changelog](CHANGELOG.md)
+
+This release fixes strict C++17 build compatibility and several issues in record recall and instruction retention. Short generation was verified on CPU and CUDA; long-context reading improvements have not been established.
+
+α1.2.2 added [PHOTON-Adapter](PHOTON-ADAPTER.md) as a separate research tool and [HPC mock and dry-run tools](HPC-AGENT.md). Neither is used by normal `.photon` conversion or inference. No long-context accuracy improvement has been demonstrated.
 
 α1.2.1 reduces memory use in optional PyTorch MTP calibration. See the [changelog](CHANGELOG.md) for the scope and test results.
 

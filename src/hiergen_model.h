@@ -743,7 +743,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     ResponsePrefix response(std::move(starts));
     PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0, rendered);
     const int instruction_start = instruction_budget ? recall.last_instruction_start(instruction_budget) : length;
-    const auto [user_hdr_begin, user_hdr_end] = recall.user_header_range();
+    const auto user_header = recall.user_header_range();
+    const int user_hdr_begin = user_header.first;
+    const int user_hdr_end = user_header.second;
     const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
     int archived = archive;
     int copied = 0;

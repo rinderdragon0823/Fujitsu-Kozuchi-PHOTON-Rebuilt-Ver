@@ -37,6 +37,15 @@ PHOTON Rebuilt 是参考[市川佑馬博士等人的论文](https://aclanthology
 
 - [@shogo-kawahara](https://github.com/shogo-kawahara), [PR #23](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/23): documented a successful CUDA build and short generation on Linux ARM64 with NVIDIA GB10. / Linux ARM64のNVIDIA GB10でCUDAビルドと短文生成を確認し、手順を追記。 / 记录了在 Linux ARM64 的 NVIDIA GB10 上成功构建 CUDA 后端并生成短文本的过程。
 
+- [@rinderdragon0823](https://github.com/rinderdragon0823), [PR #25](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/25): vectorized training-sample packing for optional MTP calibration. / オプションのMTP校正で学習サンプルを一括処理。 / 对可选 MTP 校准的训练样本打包进行向量化。
+
+- [@toshi333a](https://github.com/toshi333a), [PR #26](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/26): experimental PHOTON-Adapter, HPC mock/dry-run tooling, and staged validation notes. / 実験用PHOTON-Adapter、HPCの模擬実行・ドライラン、段階的な検証手順。 / 实验性 PHOTON-Adapter、HPC 模拟与试运行工具及分阶段验证说明。
+- [@chriskzy](https://github.com/chriskzy), [PR #27](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/27): restored strict C++17 build compatibility in HierGen. / HierGenの厳格なC++17ビルド互換性を修正。 / 修复 HierGen 在严格 C++17 模式下的构建兼容性。
+- [@chriskzy](https://github.com/chriskzy), [PR #30](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/30): Honor terminal «only» in selected headings without increasing recall tokens or bytes. / 見出し末尾の only を考慮し、復元トークン数・バイト数を増やさず除外を反映。 / 处理标题末尾的 only，并保持恢复的 token 数和字节数不增加。
+- [@chriskzy](https://github.com/chriskzy), [PR #31](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/31): Preserve bounded instructions when punctuation and the final newline share a token. / 句読点と末尾改行が同一トークンのときも、上限内の指示を保持。 / 标点与末尾换行合为同一 token 时，在原预算内保留指令。
+- [@chriskzy](https://github.com/chriskzy), [PR #32](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/32): Bridge only archived records that cross the cutoff, retaining record exclusions. / 圧縮境界をまたぐ記録だけを連結し、除外判定を維持。 / 仅桥接跨越截断边界的记录，并保留排除判断。
+- [@chriskzy](https://github.com/chriskzy), [PR #33](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/33): Match structured reference IDs at full identifier boundaries. / 構造化された参照IDの識別子境界を確認し、部分一致による誤認を防止。 / 在完整标识符边界匹配结构化引用 ID，避免子串误匹配。
+
 ## 改善に使用した資料 / References used for improvements / 改进参考资料
 
 - [ゆいまる：PHOTON Rebuiltの変換器とShino Engineの解説（note）](https://note.com/humble_bobcat51/n/nfeee25dcf05b)

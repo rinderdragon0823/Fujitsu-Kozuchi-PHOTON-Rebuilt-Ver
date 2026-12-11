@@ -1424,7 +1424,14 @@ public:
         }
         for (int i = newest_text - 1; i >= search_lo; --i) {
             const auto text = piece(prompt[i]);
-            if (text.find('\n') != std::string::npos) {
+            const auto newline = text.find('\n');
+            if (i == newest_text - 1 && newline != std::string::npos &&
+                text.find_first_not_of(" \t\r\n", newline) == std::string::npos) {
+                // Some tokenizers merge final punctuation and a trailing newline.
+                // That ends the current line, rather than introducing a new one.
+                continue;
+            }
+            if (newline != std::string::npos) {
                 return text.back() == '\n' ? i + 1 : i;
             }
         }
@@ -1435,6 +1442,30 @@ public:
     // separated by more than half a window. Score complete lines against the
     // final user paragraph and allow multiple records within a finite budget.
     std::vector<llama_token> retrieve_records(int old_end) {
+        auto original = retrieve_records(old_end, false);
+        if (std::none_of(records.begin(), records.end(), [old_end](const Record & record) {
+                return record.start < old_end && record.suffix_excluded;
+            })) return original;
+
+        // Keep the original spans if the explicit-exclusion variant would
+        // restore more tokens or decoded bytes.
+        auto original_ranges = restored_ranges;
+        auto candidate = retrieve_records(old_end, true);
+        const auto bytes = [&](const std::vector<llama_token> & ids) {
+            size_t n = 0;
+            char unused = '\0';
+            for (auto token : ids) {
+                const auto size = llama_token_to_piece(vocab, token, &unused, 0, 0, false);
+                n += size < 0 ? -size : size;
+            }
+            return n;
+        };
+        if (candidate.size() <= original.size() && bytes(candidate) <= bytes(original)) return candidate;
+        restored_ranges = std::move(original_ranges);
+        return original;
+    }
+
+    std::vector<llama_token> retrieve_records(int old_end, bool suffix_policy) {
         if (!limit || old_end <= 0) return {};
         const auto & s = span();
         if (s.kind == UserSpan::Kind::none) return retrieve_diverse(old_end);
@@ -1445,6 +1476,9 @@ public:
         if (record_prompt_end != end) build_records(begin, end);
         if (records.empty()) return retrieve_diverse(old_end);
 
+        const auto excluded = [&](const Record & record) {
+            return record.excluded || (suffix_policy && record.suffix_excluded);
+        };
         std::vector<size_t> selected;
         uint32_t covered = 0;
         // Reserve space for three complete evidence records and a bounded
@@ -1454,7 +1488,7 @@ public:
         // Its remainder is already present in the exact local window.
         int bridge = cutoff;
         for (const auto & record : records) {
-            if (!record.excluded && record.start < cutoff && cutoff <= record.end &&
+            if (!excluded(record) && record.start < cutoff && cutoff < record.end &&
                 record.end - record.start <= 2 * limit &&
                 cutoff - record.start <= limit) {
                 bridge = record.start;
@@ -1465,14 +1499,14 @@ public:
         // Fewer than two reference-bearing records can never focus the search.
         const bool focused_reference = reference_records >= 2 &&
             std::count_if(records.begin(), records.end(), [&](const Record & record) {
-                return record.has_reference && record.end <= bridge && !record.excluded && record.terms;
+                return record.has_reference && record.end <= bridge && !excluded(record) && record.terms;
             }) >= 2;
         for (int slot = 0; slot < 3; ++slot) {
             double best = 0;
             size_t found = records.size();
             for (size_t i = 0; i < records.size(); ++i) {
                 const auto & record = records[i];
-                if (record.end > bridge || record.end - record.start > remaining || record.excluded ||
+                if (record.end > bridge || record.end - record.start > remaining || excluded(record) ||
                     (focused_reference && !record.has_reference) ||
                     std::find(selected.begin(), selected.end(), i) != selected.end()) continue;
                 const uint32_t new_terms = record.terms & ~covered;
@@ -1492,7 +1526,7 @@ public:
         }
         if (selected.size() < (s.kind == UserSpan::Kind::inkling ? 2u : 1u) &&
             std::none_of(records.begin(),records.end(),
-                [](const Record & record) { return record.excluded; })) {
+                excluded)) {
             auto legacy = retrieve_diverse(old_end);
             if (legacy.empty() && !selected.empty()) {
                 restored_ranges = json::array();
@@ -1550,6 +1584,7 @@ private:
         uint32_t terms;
         double phrase_score;
         bool excluded;
+        bool suffix_excluded;
         bool has_reference;
     };
 
@@ -1854,6 +1889,19 @@ private:
         return end > 48 ? std::string_view{} : line.substr(0,end);
     }
 
+    // Reference IDs use ASCII letters, digits, hyphens and underscores.
+    // A clipped token window is not an identifier boundary.
+    static bool reference_char(unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '-' || c == '_';
+    }
+
+    static bool reference_boundary(std::string_view text, size_t first, size_t last,
+                                   bool left_continues, bool right_continues) {
+        return !(first ? reference_char(text[first - 1]) : left_continues) &&
+               !(last < text.size() ? reference_char(text[last]) : right_continues);
+    }
+
     void build_records(int begin, int end) {
         record_prompt_end = end;
         records.clear();
@@ -1879,13 +1927,27 @@ private:
                  })) lines.pop_back();
         if (lines.size() < 3) return;
         const int query_start = std::max(lines.back().first, end - 128);
+        const auto reference_continues = [&](int token, int step) {
+            for (int i = token; i >= begin && i < end; i += step) {
+                if (llama_vocab_is_control(vocab, prompt[i])) return false;
+                const auto & text = cache.at(prompt[i]);
+                if (!text.empty()) return reference_char(step < 0 ? text.back() : text.front());
+            }
+            return false;
+        };
+        const int query_begin = std::max(lines.back().first, end - 256);
         std::string query_text;
-        for (int i = std::max(lines.back().first, end - 256); i < end; ++i) query_text += cache.at(prompt[i]);
+        for (int i = query_begin; i < end; ++i) query_text += cache.at(prompt[i]);
         const auto labels = excluded_labels(query_text);
-        static const std::regex reference_pattern(R"([[:alpha:]][[:alnum:]]{0,15}[-_][0-9][[:alnum:]-]{1,20})");
+        static const std::regex reference_pattern(R"([A-Za-z][A-Za-z0-9]{0,15}[-_][0-9][A-Za-z0-9-]{1,20})");
+        const bool query_left_continues = reference_continues(query_begin - 1, -1);
         std::vector<std::string> references;
         for (std::sregex_iterator it(query_text.begin(),query_text.end(),reference_pattern), last;
-             it != last; ++it) references.push_back(it->str());
+             it != last; ++it) {
+            const size_t start = it->position();
+            if (reference_boundary(query_text, start, start + it->length(), query_left_continues, false))
+                references.push_back(it->str());
+        }
         std::unordered_map<std::string,int> query;
         std::unordered_map<uint64_t,int> phrases;
         const auto join = [](llama_token a, llama_token b) {
@@ -1950,13 +2012,29 @@ private:
             std::string raw;
             for (int i = a; i < b; ++i) raw += cache.at(prompt[i]);
             const auto heading = record_heading(raw);
-            const bool excluded = std::any_of(labels.begin(),labels.end(),[&](const std::string & label) {
+            const auto normalized = labels.empty() ? std::string{} : ascii_lower(trim_spaces(heading));
+            const bool excluded = std::any_of(labels.begin(), labels.end(), [&](const std::string & label) {
                 return heading.find(label) != std::string_view::npos;
             });
+            constexpr std::string_view suffix = " only";
+            bool suffix_excluded = false;
+            if (!excluded && normalized.size() > suffix.size() &&
+                normalized.compare(normalized.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                const auto parent_heading = normalized.substr(0, normalized.size() - suffix.size());
+                suffix_excluded = std::any_of(labels.begin(), labels.end(), [&](const std::string & label) {
+                    return parent_heading == label || parent_heading + "s" == label;
+                });
+            }
             const bool has_reference = std::any_of(references.begin(),references.end(),[&](const std::string & ref) {
-                return raw.find(ref) != std::string::npos;
+                for (size_t start = raw.find(ref); start != std::string::npos; start = raw.find(ref, start + 1)) {
+                    const size_t stop = start + ref.size();
+                    if (reference_boundary(raw, start, stop,
+                            start == 0 && reference_continues(line.first - 1, -1),
+                            stop == raw.size() && reference_continues(line.second, 1))) return true;
+                }
+                return false;
             });
-            records.push_back({a,b,terms,score,excluded,has_reference});
+            records.push_back({a,b,terms,score,excluded,suffix_excluded,has_reference});
             reference_records += (has_reference && !excluded && terms) ? 1 : 0;
         }
     }
