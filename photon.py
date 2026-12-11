@@ -91,6 +91,65 @@ def render_request(render, history):
                                       len((before + middle).encode("utf-8"))]}
 
 
+class WorkerSession:
+    """One persistent serve-internal worker serving many sequential requests.
+
+    Spawning a worker costs a process launch plus CUDA init plus a full model
+    load (about 0.9s here); the worker already loops over stdin requests with
+    the model loaded once, and it handles each request independently, so
+    reusing one process removes the per-request startup latency. Every reply
+    is token-identical to a fresh-spawn run for the same config and request.
+    """
+
+    def __init__(self, worker, config, context, device, threads, gpu_options=()):
+        command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device,*gpu_options]
+        self.proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                   encoding="utf-8",bufsize=1)
+        try:
+            self.proc.stdin.write(json.dumps(config,ensure_ascii=False)+"\n")
+            self.proc.stdin.flush()
+            first=self.proc.stdout.readline()
+            if not first or not json.loads(first).get("ready"):
+                raise RuntimeError("Shino Engine worker failed during startup")
+        except Exception:
+            self.close()
+            raise
+
+    def request(self, request):
+        proc=self.proc
+        if proc.poll() is not None:
+            raise RuntimeError("Shino Engine worker exited unexpectedly")
+        proc.stdin.write(json.dumps(request,ensure_ascii=False)+"\n")
+        proc.stdin.flush()
+        line=proc.stdout.readline()
+        if not line:
+            raise RuntimeError("Shino Engine worker exited during generation")
+        return json.loads(line)
+
+    def close(self):
+        proc=self.proc
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
 def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options):
     command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device,*gpu_options]
     with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
@@ -178,6 +237,34 @@ def chat_command(argv):
     return 0
 
 
+def serve_command(argv):
+    parser=argparse.ArgumentParser(description="Serve JSON Lines requests with one persistent worker")
+    parser.add_argument("bundle",type=Path)
+    parser.add_argument("--worker",type=Path,default=DEFAULT_WORKER)
+    parser.add_argument("--device",choices=("cpu","cuda","gpu"),default="cpu")
+    add_arguments(parser)
+    parser.add_argument("--threads",type=int,default=min(os.cpu_count() or 4,8),
+                        help="CPU threads (default: available cores, capped at 8)")
+    parser.add_argument("--context",type=int,default=65536)
+    parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
+    args=parser.parse_args(argv)
+    require_gpu(parser,args)
+    config=resolve(args.bundle,args.bundle_cache)
+    with WorkerSession(args.worker,config,args.context,args.device,args.threads,
+                       gpu_arguments(args)) as session:
+        for line in sys.stdin:
+            line=line.strip()
+            if not line:
+                continue
+            try:
+                request=json.loads(line)
+            except ValueError as error:
+                print(json.dumps({"error":f"invalid request line: {error}"}),flush=True)
+                continue
+            print(json.dumps(session.request(request),ensure_ascii=False),flush=True)
+    return 0
+
+
 def devices_command(argv):
     parser=argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} devices",
                                    description="List the inference devices visible to Shino Engine.")
@@ -198,8 +285,8 @@ def _errors():
 def main():
     # devices_command only parses --worker and runs the worker, so the wider
     # chat error tuple cannot trigger there; one dispatch covers both.
-    if sys.argv[1:2]==["devices"] or sys.argv[1:2]==["chat"]:
-        command=devices_command if sys.argv[1:2]==["devices"] else chat_command
+    if sys.argv[1:2]==["devices"] or sys.argv[1:2]==["chat"] or sys.argv[1:2]==["serve"]:
+        command={"devices":devices_command,"chat":chat_command,"serve":serve_command}[sys.argv[1]]
         try:
             return command(sys.argv[2:])
         except _errors() as error:
@@ -207,6 +294,7 @@ def main():
             return 1
     parser=argparse.ArgumentParser(description=__doc__,
         epilog="Subcommands: 'chat MODEL [--device cpu|cuda|gpu]' to run a model, "
+               "'serve MODEL' to serve JSON Lines requests with one persistent worker, "
                "'devices' to list inference devices")
     parser.add_argument("gguf",nargs="?",type=Path)
     parser.add_argument("--worker",type=Path,default=DEFAULT_WORKER)
