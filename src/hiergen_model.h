@@ -1048,24 +1048,23 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             if (stochastic && target_probs.size() < static_cast<size_t>(k) + 1) {
                 target_probs.resize(static_cast<size_t>(k) + 1);
             }
-            if (stochastic) {
-                // Includes the extra row: same wave count under parallelism.
-                // Sequential when no cutoff can trigger (see above).
-                if (sampling.top_p >= 1.0f) {
-                    for (int j = 0; j < k + 1; ++j) {
-                        softmax_top_p_into(target_rows[static_cast<size_t>(j)], vocabulary,
-                                           sampling.temperature, sampling.top_p,
-                                           target_probs[static_cast<size_t>(j)], order_scratch);
-                    }
-                } else {
-                    parallel_rows(k + 1, [&](int j) {
-                        thread_local std::vector<size_t> local_order;
-                        softmax_top_p_into(target_rows[static_cast<size_t>(j)], vocabulary,
-                                           sampling.temperature, sampling.top_p,
-                                           target_probs[static_cast<size_t>(j)], local_order);
-                    });
+            // Deferred target softmax: each row is a pure function of the
+            // already-evaluated batch, so computing rows on demand in accept
+            // order yields bit-identical distributions while skipping every
+            // row past the first rejection. The RNG stream is untouched (draws
+            // still happen in the accept loop below, in the same order), and
+            // no batch shape changes, so greedy and stochastic outputs are
+            // unchanged. On low-acceptance workloads almost every round stops
+            // at row 0, avoiding ~k/(k+1) of the target exp evaluations.
+            int target_done = 0;
+            const auto ensure_target = [&](int j) {
+                while (target_done <= j) {
+                    softmax_top_p_into(target_rows[static_cast<size_t>(target_done)], vocabulary,
+                                       sampling.temperature, sampling.top_p,
+                                       target_probs[static_cast<size_t>(target_done)], order_scratch);
+                    ++target_done;
                 }
-            }
+            };
             local_peak = std::max(local_peak, static_cast<int>(local.position));
             ++mtp_verify_batches;
             mtp_drafted += k;
@@ -1079,6 +1078,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 llama_token verified_tok = LLAMA_TOKEN_NULL;
                 bool match = false;
                 if (stochastic) {
+                    ensure_target(j);
                     const std::vector<double> & p = target_probs[static_cast<size_t>(j)];
                     const auto & q = draft_probs[j];
                     const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
@@ -1131,6 +1131,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 token = next_token;
             } else {
                 if (stochastic) {
+                    ensure_target(k);
                     next_token = sample_categorical(target_probs[static_cast<size_t>(k)], rng);
                 } else {
                     next_token = target_argmax[k];
