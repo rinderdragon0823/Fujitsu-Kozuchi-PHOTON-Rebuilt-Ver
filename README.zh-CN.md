@@ -85,8 +85,8 @@ Linux CPU 版可使用公开的 llama.cpp 源码构建。[用于基准测试的 
 
 单卡（`CUDA_VISIBLE_DEVICES=0`、RTX 4070 Ti）、CUDA 构建（`SHINO_CUDA_ARCHITECTURES=89`）、`serve-internal 32768 4 cuda`、`qwen05-mtp.photon`、提示词 "Write a very long essay about the history of computing, covering at least ten major milestones in detail. Do not stop early."、budget 256、`temperature=0.8`、`top_p=0.9`、`seed=42`：
 
-- 总览（最终版 vs pristine-HEAD，新旧交错 new/old/new/old）：新版平均解码 **6.23s**（6.25s、6.21s）vs 旧版平均解码 **23.08s**（23.06s、23.11s），256/256 词元，词元与文本完全一致。
-- 边际（同一二进制，`SHINO_MTP_STATIC` 未设置 vs `=0`）：静态平均 **6.26s** vs 强制走图平均 **6.28s**——在最终一轮中属于噪声范围；此前交错测试中静态快约 2–4%，因此总览加速主要来自管线整体（warm-resolve 缓存、常驻 tokenizer worker、prefill/decode 裁剪），而非仅平铺一项。
+- 延迟 target softmax（同一合并基线，lazy 开关交错测试）：stochastic 平均解码 **4.80s**（4.82s、4.79s）vs **6.94s**（7.18s、6.70s）——**−31%**，所有配对词元与文本完全一致。贪心不受影响（同一代码路径）且一致。原因：在接受率近零的负载下几乎每轮都在 row 0 拒绝，因此不再计算拒绝之后的各行；批形状、RNG 顺序与数值均不变故比特一致。
+- 旧总览（合并前基线 vs pristine-HEAD）：新版平均解码 **6.23s** vs 旧版 **23.08s**，256/256 词元一致。合并后不宜直接对比：上游 α1.3 recall 修复有意改动了末尾换行处理（已验证：无末尾换行提示新旧完全一致，有换行则在 recall 层分岔，与 MTP 数值无关）。
 - 贪心（budget 64、`temperature=0.0`、seed 1/7/12345）：各 seed 新旧词元一致，`drafted=174 batches=60` 双方一致，新版解码约 0.25–0.27s vs 旧版约 0.96–0.98s。
 - Inkling 17GB 包（贪心 64 词元）：多次运行确定性一致（`True`），`ntok=64`。
 - 套件：`tests/mtp_masked_projection.py` 通过 72 个 CPU 用例；`tests/smoke.py` 本体 llama+qwen2 均为 `logits_max_abs_error 0.0`（尾部 `WinError 32` 是 Windows `TemporaryDirectory` 清理时的文件锁，并非测试本体失败）。

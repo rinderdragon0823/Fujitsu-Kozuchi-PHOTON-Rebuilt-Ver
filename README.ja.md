@@ -85,8 +85,8 @@ LinuxのCPU版は公開されているllama.cppからビルドできます。[�
 
 単一GPU（`CUDA_VISIBLE_DEVICES=0`、RTX 4070 Ti）、CUDAビルド（`SHINO_CUDA_ARCHITECTURES=89`）、`serve-internal 32768 4 cuda`、`qwen05-mtp.photon`、プロンプト「Write a very long essay about the history of computing, covering at least ten major milestones in detail. Do not stop early.」、budget 256、`temperature=0.8`、`top_p=0.9`、`seed=42`：
 
-- 見出し（最終版 vs pristine-HEAD、新旧交互 new/old/new/old）：新 平均デコード **6.23秒**（6.25秒、6.21秒） vs 旧 平均デコード **23.08秒**（23.06秒、23.11秒）、256/256トークン、トークン・テキスト完全一致。
-- マージナル（同一バイナリ、`SHINO_MTP_STATIC` 未設定 vs `=0`）：static平均 **6.26秒** vs グラフ強制平均 **6.28秒** — 最終ランではノイズ水準。以前の交互測定ではstaticが+2〜4%速い回もあり、見出しの高速化はタイル化単体ではなくパイプライン一式（warm-resolveキャッシュ、永続tokenizerワーカー、prefill/decode削減）によるものです。
+- 遅延target softmax（同一マージベース、lazy有無を交互測定）：stochastic平均デコード **4.80秒**（4.82秒、4.79秒）vs **6.94秒**（7.18秒、6.70秒）— **−31%**、全ペアでトークン・テキスト完全一致。Greedyは対象外（同一コードパス）で一致。理由：受容率ほぼゼロの workload ではほぼ全ラウンドがrow 0で reject するため、reject 以降の行を計算しない。バッチ形状・RNG順序・値は不変なのでビット同一。
+- 旧見出し（マージ前ベース vs pristine-HEAD）：新平均デコード **6.23秒** vs 旧 **23.08秒**、256/256トークン一致。マージ後は単純比較不可：上流α1.3のrecall修正が末尾改行 handling を意図的に変更（検証済み：末尾改行なしプロンプトは新旧完全一致、ありはrecall層で分岐。MTP数値由来ではない）。
 - Greedy（budget 64、`temperature=0.0`、seed 1/7/12345）：全seedで新旧トークン一致、`drafted=174 batches=60` で両者一致、新デコード約0.25〜0.27秒 vs 旧約0.96〜0.98秒。
 - Inkling 17GBバンドル（greedy 64トークン）：再実行で決定的一致（`True`）、`ntok=64`。
 - スイート：`tests/mtp_masked_projection.py` は72 CPUケースPASS、`tests/smoke.py` 本体はllama+qwen2とも `logits_max_abs_error 0.0`（末尾の `WinError 32` はWindowsの `TemporaryDirectory` 削除時ロックで、本体失敗ではありません）。
