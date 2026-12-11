@@ -75,6 +75,17 @@ With `--device cuda`, Shino Engine uses every CUDA GPU that the native backend c
 - `--tensor-split W0,W1` overrides the automatic weighting (advanced). Values follow llama.cpp's logical layer count, which loop models expand, so the automatic split is usually better.
 - Without NCCL, splitting a model that fits on one GPU across several can be slower than using that GPU alone (measured about 8% on a two-GPU Windows box without NCCL; restrict with `CUDA_VISIBLE_DEVICES`). Device placement can change low-order numeric results, so outputs may differ slightly between one-GPU and multi-GPU runs.
 
+## Measured results (`speedup-mtp-packing`)
+
+Single GPU (`CUDA_VISIBLE_DEVICES=0`, RTX 4070 Ti), CUDA build (`SHINO_CUDA_ARCHITECTURES=89`), `serve-internal 32768 4 cuda`, `qwen05-mtp.photon`, prompt "Write a very long essay about the history of computing, covering at least ten major milestones in detail. Do not stop early.", budget 256, `temperature=0.8`, `top_p=0.9`, `seed=42`:
+
+- Headline (final vs pristine-HEAD, interleaved new/old/new/old): new mean decode **6.23s** (6.25s, 6.21s) vs old mean decode **23.08s** (23.06s, 23.11s), 256/256 tokens, tokens and text identical.
+- Marginal (same final binary, `SHINO_MTP_STATIC` unset vs `=0`): static mean **6.26s** vs forced-graph mean **6.28s** — within noise on the final run; earlier interleaved runs showed +2–4% for static, so the headline gain comes from the pipeline batch (warm-resolve cache, persistent tokenizer worker, prefill/decode trims), not tiling alone.
+- Greedy (budget 64, `temperature=0.0`, seeds 1/7/12345): tokens identical new vs old on every seed, `drafted=174 batches=60` both sides, new decode ~0.25–0.27s vs old ~0.96–0.98s.
+- Inkling 17GB bundle (greedy 64 tokens): deterministic across reruns (`True`), `ntok=64`.
+- Suites: `tests/mtp_masked_projection.py` PASS 72 CPU cases; `tests/smoke.py` body `logits_max_abs_error 0.0` for llama+qwen2 (the trailing `WinError 32` is a Windows `TemporaryDirectory` cleanup lock, not a test-body failure).
+- Escape hatches: `SHINO_MTP_THREADS` caps projection threads (default min(8, max(4, hw))); `SHINO_MTP_STATIC=0` forces the graph fallback for ablation.
+
 ## macOS setup (Apple Silicon CPU)
 
 Install the Xcode Command Line Tools, CMake 3.20 or later, and Python 3.11 or later.

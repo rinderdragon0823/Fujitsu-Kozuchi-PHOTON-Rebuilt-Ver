@@ -75,6 +75,17 @@ LinuxのCPU版は公開されているllama.cppからビルドできます。[�
 - `--tensor-split W0,W1` は自動配分を上書きします（上級者向け）。値はllama.cppの論理レイヤー数に対応し、ループ層モデルでは拡張されるため、通常は自動配分の方が適切です。
 - NCCLがない環境では、1枚に収まるモデルを複数GPUに分散すると単独GPUより遅くなる場合があります（NCCLなし2 GPUのWindows機で約8%を実測。`CUDA_VISIBLE_DEVICES` で絞れます）。デバイス構成により末尾精度の丸めが変わり、出力がわずかに変わることがあります。
 
+## 実測結果（`speedup-mtp-packing`）
+
+単一GPU（`CUDA_VISIBLE_DEVICES=0`、RTX 4070 Ti）、CUDAビルド（`SHINO_CUDA_ARCHITECTURES=89`）、`serve-internal 32768 4 cuda`、`qwen05-mtp.photon`、プロンプト「Write a very long essay about the history of computing, covering at least ten major milestones in detail. Do not stop early.」、budget 256、`temperature=0.8`、`top_p=0.9`、`seed=42`：
+
+- 見出し（最終版 vs pristine-HEAD、新旧交互 new/old/new/old）：新 平均デコード **6.23秒**（6.25秒、6.21秒） vs 旧 平均デコード **23.08秒**（23.06秒、23.11秒）、256/256トークン、トークン・テキスト完全一致。
+- マージナル（同一バイナリ、`SHINO_MTP_STATIC` 未設定 vs `=0`）：static平均 **6.26秒** vs グラフ強制平均 **6.28秒** — 最終ランではノイズ水準。以前の交互測定ではstaticが+2〜4%速い回もあり、見出しの高速化はタイル化単体ではなくパイプライン一式（warm-resolveキャッシュ、永続tokenizerワーカー、prefill/decode削減）によるものです。
+- Greedy（budget 64、`temperature=0.0`、seed 1/7/12345）：全seedで新旧トークン一致、`drafted=174 batches=60` で両者一致、新デコード約0.25〜0.27秒 vs 旧約0.96〜0.98秒。
+- Inkling 17GBバンドル（greedy 64トークン）：再実行で決定的一致（`True`）、`ntok=64`。
+- スイート：`tests/mtp_masked_projection.py` は72 CPUケースPASS、`tests/smoke.py` 本体はllama+qwen2とも `logits_max_abs_error 0.0`（末尾の `WinError 32` はWindowsの `TemporaryDirectory` 削除時ロックで、本体失敗ではありません）。
+- 退避口：`SHINO_MTP_THREADS` でprojectionスレッド上限（既定 min(8, max(4, hw))）、`SHINO_MTP_STATIC=0` でグラフフォールバック強制（アブレーション用）。
+
 ## macOSでの準備（Apple Silicon CPU）
 
 Xcode Command Line Tools、CMake 3.20以降、Python 3.11以降を用意します。LinuxのCPU手順にある `python -m pip install ../llama.cpp/gguf-py` までを実行し、仮想環境と指定リビジョンのllama.cppを準備します。次のコマンドで、変換とチャットに使うCPUワーカー `.build/photon-core` をビルドします。
